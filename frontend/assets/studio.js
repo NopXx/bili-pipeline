@@ -40,8 +40,13 @@ function hlsProfile(c) {
     video_bitrate: c.videoBitrate, audio_channels: c.audio.join(','), audio_bitrate: c.audioBitrate,
     segment_seconds: +c.segment, poster_seconds: +c.poster, gpu_tonemap: c.gpuTonemap || c.mode === 'hdr_auto',
     copy_audio: c.audio.includes('raw'), upload: c.upload, keep_local: c.keepLocal,
+    // null keeps every subtitle track; a list keeps only those "language|title" keys.
+    subtitles: c.subs ?? undefined,
   }
 }
+
+const TEXT_SUBS = ['subrip', 'ass', 'ssa', 'mov_text', 'webvtt', 'text']
+const subKey = s => `${s.language}|${s.title}`
 
 // Probe-aware HLS settings. `probe` is empty when the source is not local yet
 // (the Drive library queue): heights then go up to 2160 and HDR modes are off.
@@ -72,6 +77,18 @@ const HlsConfig = {
     },
     hasDts() { return this.probe.some(m => m.audio.some(a => a.codec === 'dts')) },
     lateAudio() { return this.probe.some(m => m.audio.some(a => a.first_packet > 0.25)) },
+    // One row per distinct language + title across the selected files (episodes can differ).
+    subOptions() {
+      const rows = new Map()
+      for (const m of this.probe) for (const s of m.subtitles || []) {
+        const key = subKey(s)
+        const row = rows.get(key) || { key, language: s.language, title: s.title, image: !TEXT_SUBS.includes(s.codec), files: new Set() }
+        row.files.add(m.path)
+        rows.set(key, row)
+      }
+      return [...rows.values()].map(r => ({ ...r, files: r.files.size }))
+    },
+    subCount() { const usable = this.subOptions.filter(o => !o.image); return this.config.subs ? usable.filter(o => this.config.subs.includes(o.key)).length : usable.length },
   },
   watch: { probe() { this.configureFromProbe() } },
   methods: {
@@ -99,6 +116,7 @@ const HlsConfig = {
     },
     configureFromProbe() {
       if (!this.probe.length) return
+      this.config.subs = null
       for (const r of this.config.rungs) if (isHeight(r)) { r.on = r.on && r.h <= this.maxHeight; r.rate = this.suggested(r.h) }
       for (const r of this.config.rungs) if (r.h === 'hdr' && !this.hasHdr) r.on = false
       if (!this.config.rungs.some(r => r.on && isHeight(r))) for (const r of this.config.rungs) if (isHeight(r) && r.h <= this.maxHeight && r.h >= 720) r.on = true
@@ -110,6 +128,13 @@ const HlsConfig = {
     isHeight,
     // A height above the source, or the HDR rung for a source that is not HDR (unknown = allowed).
     rungOff(r) { return isHeight(r) ? r.h > this.maxHeight : r.h === 'hdr' && this.probe.length > 0 && !this.hasHdr },
+    subOn(o) { return !o.image && (!this.config.subs || this.config.subs.includes(o.key)) },
+    toggleSub(o) {
+      const on = this.config.subs ?? this.subOptions.filter(x => !x.image).map(x => x.key)
+      this.config.subs = on.includes(o.key) ? on.filter(k => k !== o.key) : [...on, o.key]
+    },
+    // Keep only the given languages (e.g. Thai + English), or every track when `langs` is null.
+    pickSubs(langs) { this.config.subs = langs && this.subOptions.filter(o => !o.image && langs.includes(o.language)).map(o => o.key) },
     modeDisabled(mode) { return (mode === 'hdr_auto' && !this.hasHevcHdr) || (mode === 'preserve' && !this.hasHdr) },
     setMode(mode) {
       if (this.modeDisabled(mode)) return
@@ -173,6 +198,23 @@ const HlsConfig = {
         <p class="hint" v-if="hasDts">เสียง DTS จะถูกแปลงเป็น AAC ตามที่เลือก (Stereo / 5.1) เพื่อให้เบราว์เซอร์เล่นได้ · ติ๊ก “ต้นฉบับ” ถ้าต้องการเก็บ DTS เดิมไว้ด้วย</p>
         <p class="hint warn" v-if="lateAudio">เสียงเริ่มช้ากว่าภาพ: ระบบจะเติมความเงียบและปรับ timeline ให้ตรงกันเอง</p>
       </section>
+      <section class="cfg-section" v-if="subOptions.length">
+        <h3>ซับไตเติล <small class="muted">เลือก {{subCount}} / {{subOptions.filter(o => !o.image).length}}</small></h3>
+        <div class="sub-actions">
+          <button class="ghost small" @click="pickSubs(null)">ทั้งหมด</button>
+          <button class="ghost small" @click="pickSubs(['tha'])">ไทย</button>
+          <button class="ghost small" @click="pickSubs(['tha', 'eng'])">ไทย + อังกฤษ</button>
+          <button class="ghost small" @click="pickSubs([])">ไม่เอา</button>
+        </div>
+        <div class="sub-list">
+          <label class="check" v-for="o in subOptions" :key="o.key" :class="{off: o.image}"
+            :title="o.image ? 'ซับแบบรูปภาพ (PGS/VobSub) เบราว์เซอร์แสดงไม่ได้ จึงข้ามเสมอ' : ''">
+            <input type="checkbox" :checked="subOn(o)" :disabled="o.image" @change="toggleSub(o)">
+            <b>{{o.language}}</b><span v-if="o.title">{{o.title}}</span>
+            <small class="muted" v-if="probe.length > 1 && o.files < probe.length">มี {{o.files}}/{{probe.length}} ไฟล์</small>
+          </label>
+        </div>
+      </section>
       <section class="cfg-section">
         <h3>แพ็กเกจ</h3>
         <div class="options">
@@ -213,7 +255,8 @@ createApp({
     remoteProbeTimer: null, remoteSort: Shared.load('studio-remote-sort', 'name'),
     files: [], selectedFiles: [], fileSearch: '', fileSort: 'modified', filesLoadedAt: 0, uploads: [],
     convertFiles: [], probe: [], probeBusy: false, inspected: [],
-    config: withHdrRung({ ...structuredClone(HLS_DEFAULTS), ...Shared.load('studio-hls', {}) }),
+    // The subtitle pick belongs to the files being converted, so a saved one is not restored.
+    config: withHdrRung({ ...structuredClone(HLS_DEFAULTS), ...Shared.load('studio-hls', {}), subs: null }),
   } },
   computed: {
     visible() { return this.jobs.filter(job => job.kind !== 'torrent_inspect') },

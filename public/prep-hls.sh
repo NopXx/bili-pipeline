@@ -1304,6 +1304,11 @@ while IFS=$'\034' read -r codec channels language title bitrate dflt; do
   [ -n "$codec" ] || continue
   i=$sub_index
   sub_index=$((sub_index + 1))
+  # PREP_SUBTITLES: the tracks to keep, one "language|title" per line (set by the web UI).
+  if [ "${PREP_SUBTITLE_FILTER:-0}" = "1" ] && ! printf '%s\n' "${PREP_SUBTITLES:-}" | grep -Fxq -- "$language|$title"; then
+    echo "subtitle $i: $codec $language${title:+ ($title)} — not selected, skipped"
+    continue
+  fi
   case "$codec" in
     subrip | ass | ssa | mov_text | webvtt | text)
       out="$WIN_OUTDIR/${slug}.sub-${language}-${i}.vtt"

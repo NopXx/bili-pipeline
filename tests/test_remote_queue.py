@@ -35,6 +35,15 @@ class EngineEnvTests(unittest.TestCase):
         self.assertEqual(engine_env({"preserve_hdr": True, "video_bitrate": "15M"}),
                          {"PREP_LADDER": "1", "PREP_LADDER_HEIGHTS": "hdr", "PREP_HDR_BITRATE": "15M"})
 
+    def test_subtitle_selection(self):
+        # No list: every subtitle track, as before.
+        self.assertNotIn("PREP_SUBTITLE_FILTER", engine_env({"copy_video": True}))
+        picked = engine_env({"copy_video": True, "subtitles": ["tha|", "eng|Forced"]})
+        self.assertEqual((picked["PREP_SUBTITLE_FILTER"], picked["PREP_SUBTITLES"]), ("1", "tha|\neng|Forced"))
+        # An empty list means no subtitles at all, not "all of them".
+        none = engine_env({"copy_video": True, "subtitles": []})
+        self.assertEqual((none["PREP_SUBTITLE_FILTER"], none["PREP_SUBTITLES"]), ("1", ""))
+
 
 class RcloneProgressTests(unittest.TestCase):
     def test_upload_progress_from_old_and_new_rclone_formats(self):

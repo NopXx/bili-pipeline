@@ -277,6 +277,10 @@ def engine_env(config):
                       ("audio_channels", "PREP_AUDIO_CHANNELS"), ("segment_seconds", "PREP_SEGMENT_SECONDS"),
                       ("poster_seconds", "PREP_POSTER_SECONDS")):
         put(name, config.get(key))
+    # A list picks subtitle tracks by "language|title" (empty = none); no list keeps them all.
+    subtitles = config.get("subtitles")
+    if isinstance(subtitles, list):
+        env.update(PREP_SUBTITLE_FILTER="1", PREP_SUBTITLES="\n".join(str(key) for key in subtitles))
     return env
 
 
