@@ -3,7 +3,8 @@
 Every stream of the MKV (video, audio, subtitles, fonts, chapters) is copied
 untouched; the new audio is copied without re-encoding and placed after the
 existing audio tracks. With --gain it is re-encoded (AAC, --bitrate) at that
-gain; --gain match brings it to the loudness of the MKV's first audio track.
+gain; --gain match brings it to the loudness of the MKV's first audio track, and
+--gain -22LUFS to that loudness (with a limiter when peaks would pass -1 dBTP).
 
   python scripts/mux_audio.py "S03E01.mkv" "E1 [1080].mp4"            # replace S03E01.mkv in place
   python scripts/mux_audio.py "S03E01.mkv" "E1 [1080].mp4" -o out.mkv  # write a new file
@@ -22,6 +23,9 @@ import sys
 MAX_DURATION_DIFF = 2.0  # seconds; larger usually means a different cut / intro
 MAX_INTERLEAVE_GAP = 8 * 2**20  # bytes; a few seconds of video at these bitrates
 TRUE_PEAK_CEILING = -1.0  # dBTP; --gain match never pushes peaks above this
+# Sample-peak lookahead limiter for --gain <N>LUFS, set 0.5 dB under the ceiling to leave
+# room for inter-sample (true) peaks. level=0: no auto make-up gain; latency=1: no delay.
+LIMITER = f",alimiter=limit={10 ** ((TRUE_PEAK_CEILING - 0.5) / 20):.4f}:level=0:latency=1"
 
 
 def probe(path):
@@ -46,11 +50,20 @@ def mux(mkv, src, out, lang, title, offset, force, rebuild, gain, bitrate):
     # with --rebuild, drop the existing track(s) in this language and mux a fresh one
     drop = [i for i, l in enumerate(langs) if l == lang]
     new_idx = len(langs) - len(drop)
+    limit = False
     if gain == "match":
         ref = next((i for i in range(len(langs)) if i not in drop), None)
         if ref is None:
             raise SystemExit(f"--gain match needs another audio track in {mkv}")
         gain = match_gain(mkv, f"0:a:{ref}", src)
+    elif gain is not None and gain.lower().endswith("lufs"):
+        src_i, src_tp = loudness(src, "0:a:0")
+        target = float(gain[:-4])
+        gain = target - src_i
+        # The limiter holds peaks that the gain would push past the ceiling.
+        limit = src_tp + gain > TRUE_PEAK_CEILING
+        print(f"loudness: new {src_i} LUFS (peak {src_tp} dBTP) -> {target} LUFS, {gain:+.2f} dB"
+              + (", limiter on" if limit else ""))
     elif gain is not None:
         gain = float(gain)
 
@@ -67,7 +80,7 @@ def mux(mkv, src, out, lang, title, offset, force, rebuild, gain, bitrate):
             f"-metadata:s:a:{new_idx}", f"language={lang}",
             f"-metadata:s:a:{new_idx}", f"title={title}",
             f"-disposition:a:{new_idx}", "0",
-            *([f"-filter:a:{new_idx}", f"volume={gain:.2f}dB",
+            *([f"-filter:a:{new_idx}", f"volume={gain:.2f}dB" + (LIMITER if limit else ""),
                f"-c:a:{new_idx}", "aac", f"-b:a:{new_idx}", bitrate] if gain is not None else []),
             # With sparse subtitle streams the default 10s interleave timeout lets ffmpeg write
             # everything else first and dump the new audio at the end of the file, which
@@ -167,7 +180,8 @@ def main():
     ap.add_argument("--offset", type=float, default=0.0, help="delay the new audio by N seconds (negative = earlier)")
     ap.add_argument("--force", action="store_true", help="ignore a duration mismatch")
     ap.add_argument("--rebuild", action="store_true", help="replace an existing track in --lang instead of skipping")
-    ap.add_argument("--gain", help="re-encode the new audio at this gain in dB, or 'match' the MKV's first audio track")
+    ap.add_argument("--gain", help="re-encode the new audio at this gain in dB, 'match' the MKV's first audio track, "
+                    "or a loudness such as -22LUFS")
     ap.add_argument("--bitrate", default="256k", help="AAC bitrate when re-encoding (default: 256k)")
     a = ap.parse_args()
     kw = dict(lang=a.lang, title=a.title, offset=a.offset, force=a.force, rebuild=a.rebuild,
