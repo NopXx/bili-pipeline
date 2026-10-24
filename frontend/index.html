@@ -26,6 +26,7 @@
         <button type="button" class="ghost" v-if="token" @click="editingToken = false">ยกเลิก</button>
       </form>
       <button v-else class="ghost small" @click="editToken">เปลี่ยน token</button>
+      <a class="chip link" href="/transfer.html" v-if="token" title="แท็บ Unshackle (DSNP / AMZN / HMAX) อยู่ในหน้า Transfer">Unshackle / Transfer →</a>
     </header>
 
     <div class="empty-state" v-if="!token">

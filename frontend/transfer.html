@@ -21,6 +21,7 @@
         <button type="button" class="ghost" v-if="token" @click="editingToken = false">ยกเลิก</button>
       </form>
       <button v-else class="ghost small" @click="editToken">เปลี่ยน token</button>
+      <a class="chip link" href="/index.html" v-if="token && health && !health.transfer_only">← Studio (แปลง HLS)</a>
     </header>
 
     <section class="summary" v-if="token">
