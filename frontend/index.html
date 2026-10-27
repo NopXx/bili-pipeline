@@ -85,7 +85,7 @@
         </template>
 
         <!-- ───────────── Add ───────────── -->
-        <div v-if="view === 'add'" class="workspace" :class="{single: source !== 'library'}">
+        <div v-if="view === 'add'" class="workspace" :class="{single: source !== 'library' || remote.mode === 'download'}">
           <section class="card">
             <h2>เพิ่มงาน</h2>
             <div class="segmented" role="tablist">
@@ -172,6 +172,9 @@
             </div>
 
             <div v-if="source === 'library'" class="form">
+              <div class="segmented small">
+                <button v-for="m in [['hls','ดาวน์โหลด → แปลง → อัปโหลด'],['download','ดาวน์โหลดอย่างเดียว']]" :key="m[0]" :class="{on: remote.mode === m[0]}" @click="remote.mode = m[0]">{{m[1]}}</button>
+              </div>
               <div class="crumbs">
                 <template v-for="(crumb, i) in remoteCrumbs" :key="crumb.path">
                   <span class="muted" v-if="i">/</span>
@@ -229,11 +232,13 @@
                   </div>
                 </article>
               </div>
-              <p class="hint">แต่ละไฟล์เป็นงานของตัวเอง: ดาวน์โหลด (ตรวจ header ก่อน, ffprobe หลัง) → แปลง HLS ตามค่าด้านขวา → อัปโหลดไว้ข้างต้นฉบับ (ตอน.mkv ได้โฟลเดอร์ ตอน/ อยู่ข้างกัน)</p>
+              <p class="hint" v-if="remote.mode === 'download'">แต่ละไฟล์เป็นงานของตัวเอง: ดาวน์โหลด (ตรวจ header ก่อน, ffprobe หลัง) แล้วเก็บไว้ในแท็บ “ไฟล์” · ตอนเลือกไปแปลงทีหลัง HLS จะอัปโหลดไว้ข้างต้นฉบับ และเลือกลบต้นฉบับบน Drive ได้</p>
+              <p class="hint" v-else>แต่ละไฟล์เป็นงานของตัวเอง: ดาวน์โหลด (ตรวจ header ก่อน, ffprobe หลัง) → แปลง HLS ตามค่าด้านขวา → อัปโหลดไว้ข้างต้นฉบับ (ตอน.mkv ได้โฟลเดอร์ ตอน/ อยู่ข้างกัน)</p>
+              <button class="wide" v-if="remote.mode === 'download'" @click="queueRemote" :disabled="!remote.selected.length">ดาวน์โหลด {{remote.selected.length}} ไฟล์</button>
             </div>
           </section>
 
-          <aside class="card sticky" v-if="source === 'library'">
+          <aside class="card sticky" v-if="source === 'library' && remote.mode === 'hls'">
             <h2>ตั้งค่า HLS</h2>
             <hls-config :config="config" :probe="remoteProbe">
               <div class="option-flags" style="margin-top:10px">
@@ -291,6 +296,7 @@
                 <div><small>Bitrate</small>{{sourceBitrate(m)}}</div>
                 <div><small>สี</small>{{m.video.pix_fmt}} · {{m.video.hdr ? 'HDR' : 'SDR'}}</div>
               </div>
+              <chapter-markers :media="m"></chapter-markers>
             </article>
           </div>
         </section>
@@ -322,6 +328,7 @@
                   <div><small>สี</small>{{m.video.pix_fmt}}</div>
                   <div><small>ซับไตเติล</small>{{m.subtitles.length || 'ไม่มี'}}</div>
                 </div>
+                <chapter-markers :media="m"></chapter-markers>
                 <div class="tracks-wrap" v-if="m.audio.length">
                   <table class="tracks">
                     <thead><tr><th>#</th><th>ภาษา / ชื่อ</th><th>Codec</th><th>Channels</th><th>Sample</th><th>Bitrate</th><th>เริ่ม</th></tr></thead>
@@ -337,7 +344,9 @@
               <div class="option-flags" style="margin-top:10px">
                 <label class="check"><input type="checkbox" v-model="config.upload"> อัปโหลดขึ้น Drive</label>
                 <label class="check"><input type="checkbox" v-model="config.keepLocal"> เก็บ HLS ไว้ในเครื่อง</label>
+                <label class="check" v-if="convertRemoteCount" :class="{off: !config.upload}"><input type="checkbox" v-model="convertDeleteRemote" :disabled="!config.upload"> ลบไฟล์ต้นฉบับบน Drive เมื่อสำเร็จ ({{convertRemoteCount}} ไฟล์)</label>
               </div>
+              <p class="hint" v-if="convertRemoteCount">ไฟล์ที่ดาวน์โหลดจากคลัง Drive: HLS จะอัปโหลดไว้ข้างต้นฉบับ · ลบต้นฉบับก็ต่อเมื่อเห็น playlist บน Drive แล้ว · ไฟล์ในเครื่องไม่ถูกลบ{{config.upload ? '' : ' · ต้องเปิดอัปโหลดขึ้น Drive ก่อนจึงลบต้นฉบับได้'}}</p>
             </hls-config>
             <button class="wide" @click="startConvert" :disabled="!convertFiles.length || !config.audio.length || probeBusy">เริ่มแปลง {{convertFiles.length}} ไฟล์</button>
           </aside>

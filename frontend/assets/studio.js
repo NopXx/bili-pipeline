@@ -48,6 +48,40 @@ function hlsProfile(c) {
 const TEXT_SUBS = ['subrip', 'ass', 'ssa', 'mov_text', 'webvtt', 'text']
 const subKey = s => `${s.language}|${s.title}`
 
+// Chapter markers of one probed file, as they will land in the HLS manifest:
+// a timeline strip plus one row per chapter. `kind` marks the skippable parts.
+const CHAPTER_KINDS = { intro: 'อินโทร', recap: 'ย้อนความ', credits: 'เครดิต', preview: 'ตัวอย่างตอนหน้า' }
+const ChapterMarkers = {
+  props: { media: { type: Object, required: true } },
+  data() { return { CHAPTER_KINDS } },
+  computed: {
+    chapters() { return this.media.chapters || [] },
+    total() { return Math.max(+this.media.duration || 0, ...this.chapters.map(c => c.end)) || 1 },
+  },
+  methods: {
+    clock: Shared.clock,
+    span(c) { return { left: `${c.start / this.total * 100}%`, width: `${(c.end - c.start) / this.total * 100}%` } },
+  },
+  template: `
+    <div class="markers">
+      <small class="muted">Marker · {{chapters.length ? chapters.length + ' ตอน' : 'ไม่มีในไฟล์นี้'}}</small>
+      <template v-if="chapters.length">
+        <div class="marker-bar">
+          <span v-for="(c, i) in chapters" :key="i" :class="c.kind || 'plain'" :style="span(c)"
+            :title="(c.title || 'ไม่มีชื่อ') + ' · ' + clock(c.start) + '–' + clock(c.end)"></span>
+        </div>
+        <ol class="marker-list">
+          <li v-for="(c, i) in chapters" :key="i">
+            <i :class="c.kind || 'plain'"></i>
+            <span class="marker-title">{{c.title || 'ไม่มีชื่อ'}}</span>
+            <span class="tag" v-if="c.kind">ข้ามได้ · {{CHAPTER_KINDS[c.kind]}}</span>
+            <span class="marker-time">{{clock(c.start)}}–{{clock(c.end)}}</span>
+          </li>
+        </ol>
+      </template>
+    </div>`,
+}
+
 // Probe-aware HLS settings. `probe` is empty when the source is not local yet
 // (the Drive library queue): heights then go up to 2160 and HDR modes are off.
 const HlsConfig = {
@@ -251,7 +285,10 @@ createApp({
     torrentUpload: { upload: false, removeLocal: true, ...Shared.load('studio-torrent-upload', {}) },
     inspectionJob: '', inspectionPending: false,
     driveLink: '',
-    remote: { root: '', path: '', items: [], selected: [], sizes: {}, busy: false, error: '', loaded: false, deleteSource: false, probes: {}, probing: false },
+    // mode: 'hls' runs the whole chain; 'download' only fetches into downloads/remote/.
+    remote: { root: '', path: '', items: [], selected: [], sizes: {}, busy: false, error: '', loaded: false, deleteSource: false, probes: {}, probing: false,
+      mode: Shared.load('studio-remote-mode', 'hls') },
+    convertDeleteRemote: false,
     remoteProbeTimer: null, remoteSort: Shared.load('studio-remote-sort', 'name'),
     files: [], selectedFiles: [], fileSearch: '', fileSort: 'modified', filesLoadedAt: 0, uploads: [],
     convertFiles: [], probe: [], probeBusy: false, inspected: [],
@@ -323,6 +360,13 @@ createApp({
     },
     remoteVideos() { return this.remote.items.filter(f => !f.dir && f.video) },
     remoteSelectedSize() { return this.remote.selected.reduce((n, p) => n + (+this.remote.sizes[p] || 0), 0) },
+    // Drive original of each convert file that a download-only Drive-queue job fetched.
+    convertOrigins() {
+      const origins = {}
+      for (const f of this.files) if (f.remote_source && this.convertFiles.includes(f.path)) origins[f.path] = f.remote_source
+      return origins
+    },
+    convertRemoteCount() { return Object.keys(this.convertOrigins).length },
     visibleFiles() {
       const q = this.fileSearch.trim().toLowerCase()
       const rows = q ? this.files.filter(f => f.relative.toLowerCase().includes(q)) : [...this.files]
@@ -341,6 +385,7 @@ createApp({
     source(value) { if (value === 'library' && !this.remote.loaded) this.loadRemote('') },
     torrentSource() { this.resetTorrent() },
     remoteSort(value) { Shared.save('studio-remote-sort', value) },
+    'remote.mode'(value) { Shared.save('studio-remote-mode', value) },
     'remote.selected'() { clearTimeout(this.remoteProbeTimer); this.remoteProbeTimer = setTimeout(() => this.probeRemote(), 700) },
     biliOptions: { deep: true, handler(value) { Shared.save('studio-bili-options', { ...value, redownload: false }) } },
     torrentUpload: { deep: true, handler(value) { Shared.save('studio-torrent-upload', value) } },
@@ -531,11 +576,13 @@ createApp({
     async queueRemote() {
       const paths = [...this.remote.selected]
       if (!paths.length) return
-      if (this.remote.deleteSource && !confirm(`หลังอัปโหลด HLS สำเร็จ จะลบไฟล์ต้นฉบับ ${paths.length} ไฟล์ออกจาก Drive ต่อหรือไม่?`)) return
+      const downloadOnly = this.remote.mode === 'download'
+      const deleteSource = !downloadOnly && this.remote.deleteSource
+      if (deleteSource && !confirm(`หลังอัปโหลด HLS สำเร็จ จะลบไฟล์ต้นฉบับ ${paths.length} ไฟล์ออกจาก Drive ต่อหรือไม่?`)) return
       try {
-        const r = await this.api('/api/remote/queue', { paths, hls: hlsProfile(this.config), delete_remote_source: this.remote.deleteSource })
+        const r = await this.api('/api/remote/queue', { paths, hls: downloadOnly ? null : hlsProfile(this.config), delete_remote_source: deleteSource })
         this.remote.selected = []
-        this.queued(r.jobs[0], `เพิ่ม ${r.jobs.length} ไฟล์เข้าคิว: ดาวน์โหลด → แปลง HLS → อัปโหลด`)
+        this.queued(r.jobs[0], `เพิ่ม ${r.jobs.length} ไฟล์เข้าคิว: ${downloadOnly ? 'ดาวน์โหลดอย่างเดียว' : 'ดาวน์โหลด → แปลง HLS → อัปโหลด'}`)
       } catch (error) { this.fail(error) }
     },
 
@@ -638,9 +685,11 @@ createApp({
     async startConvert() {
       const c = this.config
       if (!this.convertFiles.length || !c.audio.length || (c.mode === 'ladder' && !c.rungs.some(r => r.on))) return
+      const deleteRemote = c.upload && this.convertRemoteCount > 0 && this.convertDeleteRemote
+      if (deleteRemote && !confirm(`หลังอัปโหลด HLS สำเร็จ จะลบไฟล์ต้นฉบับ ${this.convertRemoteCount} ไฟล์ออกจาก Drive ต่อหรือไม่?`)) return
       try {
-        const r = await this.api('/api/process', { files: this.convertFiles, ...hlsProfile(c) })
-        this.convertFiles = []; this.probe = []
+        const r = await this.api('/api/process', { files: this.convertFiles, ...hlsProfile(c), delete_remote_source: deleteRemote })
+        this.convertFiles = []; this.probe = []; this.convertDeleteRemote = false
         this.queued(r.job, r.jobs?.length > 1 ? `เพิ่ม ${r.jobs.length} ไฟล์เข้าคิวแปลง (แยกงานละไฟล์ ใช้ทุก GPU)` : 'เริ่มแปลง HLS แล้ว')
       } catch (error) { this.fail(error) }
     },
@@ -669,4 +718,5 @@ createApp({
   .component('job-card', Shared.JobCard)
   .component('log-drawer', Shared.LogDrawer)
   .component('hls-config', HlsConfig)
+  .component('chapter-markers', ChapterMarkers)
   .mount('#studio')

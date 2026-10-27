@@ -133,6 +133,20 @@ class VideoAspectTests(unittest.TestCase):
             _, imax = self.web.video_aspect(stream, w, h)
             self.assertFalse(imax)
 
+    def test_chapters_drop_short_and_tag_kinds(self):
+        info = {"format": {"start_time": "0.000000"}, "chapters": [
+            {"start_time": "0.000000", "end_time": "1301.279000", "tags": {"title": "Chapter 1"}},
+            {"start_time": "1301.279000", "end_time": "1331.319000", "tags": {"title": "Credits"}},
+            {"start_time": "1331.319000", "end_time": "1331.328000", "tags": {"title": "Chapter 2"}},
+        ]}
+        self.assertEqual(self.web.media_chapters(info), [
+            {"title": "Chapter 1", "kind": None, "start": 0.0, "end": 1301.279},
+            {"title": "Credits", "kind": "credits", "start": 1301.279, "end": 1331.319},
+        ])
+        self.assertEqual([self.web.chapter_kind(t) for t in ("Intro", "OP", "Recap", "Preview", "Development")],
+                         ["intro", "intro", "recap", "preview", None])
+        self.assertEqual(self.web.media_chapters({}), [])
+
     def test_no_video_stream(self):
         self.assertEqual(self.web.video_aspect({}, 0, 0), (None, False))
         self.assertEqual(self.web.video_aspect({"display_aspect_ratio": "0:0"}, 0, 0), (None, False))

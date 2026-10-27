@@ -1715,7 +1715,7 @@ source_video_kept = sys.argv[9] == "1"
 def probe(path):
     try:
         p = subprocess.run(
-            ["ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", str(path)],
+            ["ffprobe", "-v", "error", "-show_format", "-show_streams", "-show_chapters", "-of", "json", str(path)],
             check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True
         )
         return json.loads(p.stdout or "{}")
@@ -1824,6 +1824,35 @@ fmt = source_probe.get("format") or {}
 video_src = next((s for s in streams if s.get("codec_type") == "video"), {})
 audio_src = [s for s in streams if s.get("codec_type") == "audio"]
 sub_src = [s for s in streams if s.get("codec_type") == "subtitle"]
+
+
+# Chapter markers, in milliseconds from the start of the HLS stream (the output
+# starts at 0, so the source's own start_time is subtracted).  `kind` tags the
+# markers a player can offer to skip; untitled or generic chapters get null.
+# Chapters under a second are dropped: some services end the file with a
+# zero-length "Chapter N" that is no use as a seek target.
+def chapter_kind(title):
+    t = title.lower()
+    if re.search(r"\b(recap|previously)\b", t): return "recap"
+    if re.search(r"\b(intro|opening|op)\b", t): return "intro"
+    if re.search(r"\b(credits?|ending|ed|outro)\b", t): return "credits"
+    if re.search(r"\b(preview|next episode)\b", t): return "preview"
+    return None
+
+
+src_start = as_float(fmt.get("start_time")) or 0.0
+chapters = []
+for c in source_probe.get("chapters") or []:
+    start, end = as_float(c.get("start_time")), as_float(c.get("end_time"))
+    if start is None or end is None or end - start < 1:
+        continue
+    title = str((c.get("tags") or {}).get("title") or "").strip()
+    chapters.append({
+        "title": title or None,
+        "startMs": max(0, round((start - src_start) * 1000)),
+        "endMs": max(0, round((end - src_start) * 1000)),
+        "kind": chapter_kind(title),
+    })
 
 sw = as_int(video_src.get("width")) or 0
 sh = as_int(video_src.get("height")) or 0
@@ -2137,6 +2166,7 @@ info = {
     },
     "audioTracks": audio_tracks,
     "subtitleTracks": subtitle_tracks,
+    "chapters": chapters,
     "renditions": {
         "video": video_renditions,
         "audio": audio_renditions,

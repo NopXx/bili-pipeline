@@ -75,6 +75,19 @@
 .facts > div{background:#0c1017;border-radius:8px;padding:7px 10px;font-size:13px;overflow-wrap:anywhere}
 .facts small{display:block;color:var(--muted);font-size:11.5px}
 .tracks-wrap{overflow-x:auto;margin-top:10px}
+.markers{margin-top:10px;display:flex;flex-direction:column;gap:6px}
+.marker-bar{position:relative;height:10px;background:#0c1017;border-radius:5px;overflow:hidden}
+.marker-bar span{position:absolute;top:0;bottom:0;border-right:2px solid var(--card2)}
+.marker-list{list-style:none;margin:0;padding:0;font-size:12.5px}
+.marker-list li{display:flex;align-items:center;gap:8px;padding:3px 0}
+.marker-list i{width:8px;height:8px;border-radius:2px;flex:none}
+.marker-title{flex:1;min-width:0;overflow-wrap:anywhere}
+.marker-time{color:var(--muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.markers .plain{background:var(--faint)}
+.markers .intro{background:var(--violet)}
+.markers .recap{background:var(--amber)}
+.markers .credits{background:var(--cyan)}
+.markers .preview{background:var(--green)}
 .tracks{width:100%;border-collapse:collapse;font-size:12.5px;font-variant-numeric:tabular-nums}
 .tracks th{color:var(--muted);font-weight:600;text-align:left;padding:5px 8px;border-bottom:1px solid var(--line)}
 .tracks td{padding:5px 8px;border-bottom:1px solid var(--line2);white-space:nowrap}

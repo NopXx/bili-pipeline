@@ -248,6 +248,56 @@ class RemoteQueueTests(unittest.TestCase):
             handler.handle_process({"files": [str(videos[0]), "/etc/passwd"]})
         self.assertEqual((sent[0][0], submit.call_count), (400, 0))
 
+    def test_download_only_then_convert_can_delete_remote_original(self):
+        web = self.web
+        download = web.enqueue_remote_download("Show/S1/E01.mkv", {"hls": None, "delete_remote_source": False})
+        config = json.loads(Path(web.JOBS_DIR, download + ".config.json").read_text())
+        local = Path(config["destination"]) / "E01.mkv"
+        local.parent.mkdir(parents=True)
+        local.write_bytes(b"video")
+        web.queue._state(web.jobs[download], video_files=[str(local)])
+        web.on_job_complete(web.jobs[download], 0)
+        self.assertNotIn("convert_job", json.loads(Path(web.jobs[download]["state"]).read_text()))
+
+        # The Files tab knows where it came from; a file from elsewhere does not.
+        other = Path(os.environ["BILI_DOWNLOADS_DIR"], "torrents", "Other.mkv")
+        other.parent.mkdir(parents=True, exist_ok=True)
+        other.write_bytes(b"video")
+        self.assertEqual(web.remote_origin(str(local)), "Show/S1/E01.mkv")
+        self.assertIsNone(web.remote_origin(str(other)))
+
+        sent = []
+        handler = web.H.__new__(web.H)
+        handler._send = lambda code, body: sent.append((code, json.loads(body)))
+        with patch.object(web.queue, "submit") as submit:
+            handler.handle_process({"files": [str(local)], "ladder": True, "delete_remote_source": True})
+        self.assertEqual((sent[-1][0], submit.call_count), (400, 0))  # deleting needs the upload
+        handler.handle_process({"files": [str(local), str(other)], "ladder": True, "upload": True, "delete_remote_source": True})
+        code, body = sent[-1]
+        self.assertEqual(code, 200, body)
+        convert, plain = body["jobs"]
+        meta = json.loads(Path(web.JOBS_DIR, convert + ".meta.json").read_text())
+        self.assertEqual(meta["pipeline"], {"remote_source": "Show/S1/E01.mkv", "delete_remote_source": True, "local_files": []})
+        self.assertNotIn("pipeline", json.loads(Path(web.JOBS_DIR, plain + ".meta.json").read_text()))
+
+        # The bundle uploads beside the original, which is deleted once its playlist is there.
+        bundle = Path(os.environ["BILI_HLS_DIR"], convert, "E01")
+        web.queue._state(web.jobs[convert], outputs=[str(bundle)])
+        web.on_job_complete(web.jobs[convert], 0)
+        upload = json.loads(Path(web.jobs[convert]["state"]).read_text())["upload_job"]
+        upload_meta = json.loads(Path(web.JOBS_DIR, upload + ".meta.json").read_text())
+        self.assertEqual(upload_meta["remote_dirs"], ["Show/S1/E01"])
+        calls = []
+
+        def fake_run(command, **kwargs):
+            calls.append(command)
+            return subprocess.CompletedProcess(command, 0, "E01.m3u8\n" if command[1] == "lsf" else "", "")
+
+        with patch.object(web.subprocess, "run", fake_run):
+            web.finish_remote_pipeline(web.jobs[upload], meta["pipeline"], [str(bundle)], upload_meta["remote_dirs"])
+        self.assertEqual(calls[-1], ["rclone", "deletefile", "metube:tube/Show/S1/E01.mkv"])
+        self.assertTrue(local.exists())  # the downloaded copy stays
+
     def test_pages_pin_assets_to_their_content(self):
         web = self.web
         page = '<script src="/assets/studio.js"></script><link href="/assets/missing.css">'

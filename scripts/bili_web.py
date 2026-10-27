@@ -246,10 +246,43 @@ def video_aspect(video_stream, width=0, height=0):
     return aspect_ratio, 1.88 <= aspect_ratio <= 1.92
 
 
+def chapter_kind(title):
+    """Which skippable part a chapter title names; same rules as prep-hls.sh's manifest."""
+    t = (title or "").lower()
+    if re.search(r"\b(recap|previously)\b", t): return "recap"
+    if re.search(r"\b(intro|opening|op)\b", t): return "intro"
+    if re.search(r"\b(credits?|ending|ed|outro)\b", t): return "credits"
+    if re.search(r"\b(preview|next episode)\b", t): return "preview"
+    return None
+
+
+def media_chapters(info):
+    """Chapter markers as the HLS manifest will carry them: seconds from the
+    stream start, and chapters under a second dropped (see prep-hls.sh)."""
+    def seconds(value):
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return None
+
+    origin = seconds((info.get("format") or {}).get("start_time")) or 0.0
+    chapters = []
+    for chapter in info.get("chapters") or []:
+        start, end = seconds(chapter.get("start_time")), seconds(chapter.get("end_time"))
+        if start is None or end is None or end - start < 1:
+            continue
+        title = str((chapter.get("tags") or {}).get("title") or "").strip()
+        chapters.append({
+            "title": title, "kind": chapter_kind(title),
+            "start": round(max(0.0, start - origin), 3), "end": round(max(0.0, end - origin), 3),
+        })
+    return chapters
+
+
 def probe_media(target, path, name, timeout=30):
     """ffprobe summary of one media file (a local path or an http URL) for the UI."""
     result = subprocess.run(
-        ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", target],
+        ["ffprobe", "-v", "error", "-show_streams", "-show_format", "-show_chapters", "-of", "json", target],
         capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout,
     )
     if result.returncode != 0:
@@ -313,6 +346,7 @@ def probe_media(target, path, name, timeout=30):
             "language": (stream.get("tags") or {}).get("language", "und"),
             "title": (stream.get("tags") or {}).get("title", ""),
         } for stream in subtitles],
+        "chapters": media_chapters(info),
     }
 
 
@@ -448,6 +482,24 @@ def read_json(path):
 def append_log(item, message):
     with open(item["log"], "a", encoding="utf-8") as out:
         out.write(f"==> {message}\n")
+
+
+def remote_origin(path, cache=None):
+    """The Drive original (path under BILI_RCLONE_REMOTE) of a file a Drive-queue
+    download left in downloads/remote/<job>/, or None for any other file."""
+    if not RCLONE_REMOTE:
+        return None
+    relative = os.path.relpath(os.path.realpath(path), os.path.join(DOWNLOADS_DIR, "remote"))
+    job = relative.replace(os.sep, "/").split("/", 1)[0]
+    if relative.startswith("..") or job == relative or not re.fullmatch(r"[0-9a-f]{16}", job):
+        return None
+    if cache is not None and job in cache:
+        return cache[job]
+    meta = read_json(os.path.join(JOBS_DIR, job + ".meta.json"))
+    source = meta.get("source") if meta.get("kind") == "remote_download" else None
+    if cache is not None:
+        cache[job] = source
+    return source
 
 
 def finish_remote_pipeline(upload_item, pipeline, bundles, remote_dirs=None):
@@ -1350,8 +1402,21 @@ class H(BaseHTTPRequestHandler):
             resolved = os.path.realpath(path)
             if not resolved.startswith(DOWNLOADS_DIR + os.sep) or not os.path.isfile(resolved):
                 return self._send(400, json.dumps({"error": f"invalid downloaded file: {path}"}))
+        delete_remote = bool(body.get("delete_remote_source"))
+        if delete_remote and not body.get("upload"):
+            return self._send(400, json.dumps({"error": "ลบต้นฉบับบน Drive ได้เฉพาะเมื่อเปิดอัปโหลดขึ้น Drive"}))
+
+        def pipeline_for(path):
+            # A file from a download-only Drive-queue job: upload the bundle
+            # beside its Drive original and, if asked, delete that original
+            # afterwards. The local file is the user's to keep or delete.
+            origin = remote_origin(path)
+            if not origin:
+                return None
+            return {"remote_source": origin, "delete_remote_source": delete_remote, "local_files": []}
+
         try:
-            created = [enqueue_process({**body, "files": [path]}) for path in files] if files else [enqueue_process(body)]
+            created = [enqueue_process({**body, "files": [path]}, pipeline=pipeline_for(path)) for path in files] if files else [enqueue_process(body)]
         except ValueError as exc:
             return self._send(400, json.dumps({"error": str(exc)}))
         self._send(200, json.dumps({"job": created[0], "jobs": created}))
@@ -1869,6 +1934,7 @@ class H(BaseHTTPRequestHandler):
 
     def handle_list_downloads(self, body):
         out = []
+        origins = {}
         for root, _dirs, names in os.walk(DOWNLOADS_DIR):
             for n in names:
                 p = os.path.join(root, n)
@@ -1879,7 +1945,8 @@ class H(BaseHTTPRequestHandler):
                 try:
                     info = os.stat(p)
                     out.append({"path": p, "relative": os.path.relpath(p, DOWNLOADS_DIR),
-                                "size": info.st_size, "modified": info.st_mtime})
+                                "size": info.st_size, "modified": info.st_mtime,
+                                "remote_source": remote_origin(p, origins)})
                 except OSError:
                     continue
         out.sort(key=lambda f: f["size"], reverse=True)
