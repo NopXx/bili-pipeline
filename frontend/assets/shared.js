@@ -15,7 +15,7 @@ const Shared = (() => {
   const FILTERS = { all: 'ทั้งหมด', running: 'กำลังทำงาน', waiting: 'รอคิว / หยุดไว้', done: 'เสร็จแล้ว', failed: 'ล้มเหลว / ยกเลิก' }
   const KIND = {
     torrent: 'BitTorrent', drive_download: 'Google Drive', remote_download: 'คลัง Drive', download: 'Bilibili',
-    upload: 'อัปโหลด', hls: 'แปลง HLS', torrent_inspect: 'อ่าน torrent', unshackle: 'Unshackle',
+    upload: 'อัปโหลด', hls: 'แปลง HLS', anime4k: 'Anime4K', torrent_inspect: 'อ่าน torrent', unshackle: 'Unshackle',
   }
   const ACTIVE = ['queued', 'running', 'paused']
   const RETRYABLE = ['failed', 'interrupted', 'cancelled', 'stopped']
@@ -73,7 +73,7 @@ const Shared = (() => {
   function statusLabel(status) { return STATUS[status] || status }
   function laneOf(job) {
     if (job.lane === 'upload' || job.kind === 'upload') return 'upload'
-    if (job.lane === 'convert' || job.kind === 'hls') return 'convert'
+    if (job.lane === 'convert' || job.kind === 'hls' || job.kind === 'anime4k') return 'convert'
     return 'download'
   }
   function kindLabel(job) { return KIND[job.kind] || job.kind || job.lane }

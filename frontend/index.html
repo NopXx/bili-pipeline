@@ -43,8 +43,8 @@
       </section>
 
       <nav class="studio-nav">
-        <button v-for="entry in [['queue','คิวงาน'],['add','เพิ่มงาน'],['files','ไฟล์'],['convert','แปลง HLS']]" :key="entry[0]" :class="{on: view === entry[0]}" @click="view = entry[0]">
-          {{entry[1]}}<em v-if="entry[0] === 'queue' && counts.running">{{counts.running}}</em><em v-if="entry[0] === 'convert' && convertFiles.length">{{convertFiles.length}}</em>
+        <button v-for="entry in [['queue','คิวงาน'],['add','เพิ่มงาน'],['files','ไฟล์'],['convert','แปลง HLS'],['anime4k','Anime4K']]" :key="entry[0]" :class="{on: view === entry[0]}" @click="view = entry[0]">
+          {{entry[1]}}<em v-if="entry[0] === 'queue' && counts.running">{{counts.running}}</em><em v-if="entry[0] === 'convert' && convertFiles.length">{{convertFiles.length}}</em><em v-if="entry[0] === 'anime4k' && a4kFiles.length">{{a4kFiles.length}}</em>
         </button>
       </nav>
 
@@ -273,6 +273,7 @@
           <div class="selection" v-if="selectedFiles.length">
             <span>เลือก {{selectedFiles.length}} ไฟล์ · {{size(selectedFilesSize)}}</span>
             <button class="small" @click="openConverter(selectedFiles)" :disabled="!selectedVideos.length">แปลง HLS</button>
+            <button class="ghost small" @click="openAnime4K(selectedFiles)" :disabled="!selectedVideos.length">Anime4K</button>
             <button class="ghost small" @click="inspectSelected" :disabled="probeBusy"><span class="spinner dim" v-if="probeBusy"></span>ตรวจไฟล์</button>
             <button class="ghost small" @click="uploadSource">อัปโหลดต้นฉบับ</button>
             <button class="ghost small" @click="renameFile" v-if="selectedFiles.length === 1">เปลี่ยนชื่อ</button>
@@ -349,6 +350,100 @@
               <p class="hint" v-if="convertRemoteCount">ไฟล์ที่ดาวน์โหลดจากคลัง Drive: HLS จะอัปโหลดไว้ข้างต้นฉบับ · ลบต้นฉบับก็ต่อเมื่อเห็น playlist บน Drive แล้ว · ไฟล์ในเครื่องไม่ถูกลบ{{config.upload ? '' : ' · ต้องเปิดอัปโหลดขึ้น Drive ก่อนจึงลบต้นฉบับได้'}}</p>
             </hls-config>
             <button class="wide" @click="startConvert" :disabled="!convertFiles.length || !config.audio.length || probeBusy">เริ่มแปลง {{convertFiles.length}} ไฟล์</button>
+          </aside>
+        </div>
+
+        <!-- ───────────── Anime4K ───────────── -->
+        <div v-if="view === 'anime4k'" class="workspace">
+          <section class="card">
+            <div class="toolbar">
+              <h2 class="grow-title">Anime4K <small class="muted">ฟื้นภาพอนิเมะด้วย GPU (Restore CNN)</small></h2>
+              <button class="ghost small" @click="view = 'files'">เลือกไฟล์</button>
+            </div>
+            <div class="empty" v-if="!a4kFiles.length">
+              ยังไม่ได้เลือกไฟล์ ไปที่แท็บ “ไฟล์” แล้วเลือกวิดีโอ กด “Anime4K”<br>
+              <button class="small" style="margin-top:10px" @click="view = 'files'">ไปที่แท็บไฟล์</button>
+            </div>
+            <template v-else>
+              <p class="note-bad" v-if="health && health.anime4k === false">เครื่องนี้ไม่มี PyTorch จึงรัน Anime4K ไม่ได้ (ติดตั้ง torch ที่รองรับ CUDA ก่อน)</p>
+              <div class="a4k-preview">
+                <div class="toolbar">
+                  <select v-model="a4kPreview.path" class="grow" aria-label="ไฟล์สำหรับดูตัวอย่าง">
+                    <option v-for="p in a4kFiles" :key="p" :value="p">{{basename(p)}}</option>
+                  </select>
+                  <label class="inline">วินาทีที่ <input type="number" min="0" step="1" v-model.number="a4kPreview.seconds" class="num"></label>
+                  <button class="small" @click="previewAnime4K" :disabled="a4kPreview.busy || !a4kPreview.path"><span class="spinner" v-if="a4kPreview.busy"></span>ดูตัวอย่าง</button>
+                </div>
+                <a4k-compare v-if="a4kPreview.after" :before="a4kPreview.before" :after="a4kPreview.after" :strength="a4k.strength"
+                  :label="`Anime4K ${a4k.model.replace('_', ' ')} · ${a4k.strength}%`"></a4k-compare>
+                <p class="hint warn" v-if="a4kPreviewStale">ตั้งค่าโมเดล/ไฟล์/เวลาเปลี่ยนไป กด “ดูตัวอย่าง” อีกครั้งเพื่ออัปเดตภาพ (ความชัดอัปเดตทันที)</p>
+                <p class="hint" v-else-if="a4kPreview.after">ลากแถบใต้ภาพเพื่อเทียบ · ซ้าย = ต้นฉบับ ขวา = Anime4K · ปรับความชัดทางขวาแล้วภาพเปลี่ยนทันที · {{a4kPreview.info}}</p>
+                <p class="hint" v-else>กด “ดูตัวอย่าง” เพื่อเทียบเฟรมเดียวก่อนเริ่มทั้งตอน (ครั้งแรกใช้เวลาโหลดโมเดลราว 10 วินาที)</p>
+              </div>
+              <div class="note-muted" v-if="probeBusy"><span class="spinner dim"></span> กำลังตรวจไฟล์…</div>
+              <div class="sources">
+                <article class="source" v-for="m in a4kProbe" :key="m.path">
+                  <div class="source-head">
+                    <h3>{{m.name}}</h3>
+                    <span class="tag" :class="m.video.hdr ? 'hdr' : ''">{{m.video.hdr ? 'HDR (ไม่รองรับ)' : 'SDR'}}</span>
+                    <button class="ghost small" @click="removeAnime4KFile(m.path)" aria-label="เอาออก">✕</button>
+                  </div>
+                  <div class="facts">
+                    <div><small>ขนาด · ความยาว</small>{{size(m.size)}} · {{clock(m.duration)}}</div>
+                    <div><small>วิดีโอ</small>{{m.video.codec}} · {{m.video.width}}×{{m.video.height}} · {{fps(m.video.fps)}} fps</div>
+                    <div><small>สี</small>{{m.video.pix_fmt}}</div>
+                    <div><small>เสียง · ซับ</small>{{m.audio.length}} · {{m.subtitles.length}} (คัดลอกทั้งหมด)</div>
+                  </div>
+                </article>
+                <p class="hint" v-if="a4kFiles.length > a4kProbe.length && !probeBusy">และอีก {{a4kFiles.length - a4kProbe.length}} ไฟล์</p>
+              </div>
+            </template>
+          </section>
+          <aside class="card sticky">
+            <h2>ตั้งค่า Anime4K</h2>
+            <div class="cfg">
+              <div class="cfg-section">
+                <h3>โมเดล</h3>
+                <div class="mode-grid">
+                  <button v-for="m in A4K_MODELS" :key="m[0]" class="mode-card" :class="{on: a4k.model === m[0]}" @click="a4k.model = m[0]">
+                    <b>{{m[1]}}</b><small>{{m[2]}}</small>
+                  </button>
+                </div>
+                <label class="check"><input type="checkbox" v-model="a4k.clamp"> Clamp highlights (กันขอบสว่างเกิน แนะนำ)</label>
+              </div>
+              <div class="cfg-section">
+                <h3>ความชัด <b class="strength-value">{{a4k.strength}}%</b></h3>
+                <input type="range" min="0" max="200" step="5" v-model.number="a4k.strength" aria-label="ความชัด">
+                <div class="sub-actions">
+                  <button v-for="s in A4K_STRENGTHS" :key="s[0]" class="ghost small" :class="{on: a4k.strength === s[0]}" @click="a4k.strength = s[0]">{{s[1]}} {{s[0]}}%</button>
+                </div>
+                <p class="hint">0% = ต้นฉบับ · 100% = Anime4K ตามต้นแบบ · มากกว่า 100% คมขึ้นอีกแต่อาจเห็นขอบ/noise · ดูผลได้ทันทีในภาพตัวอย่าง</p>
+                <p class="hint warn" v-if="!a4kPreview.after && a4kFiles.length">กด “ดูตัวอย่าง” ทางซ้ายเพื่อดูผลความชัดก่อนเริ่ม</p>
+              </div>
+              <div class="cfg-section">
+                <h3>ขนาดผลลัพธ์</h3>
+                <select v-model.number="a4k.height">
+                  <option :value="0">เท่าต้นฉบับ</option><option :value="720">720p</option><option :value="1080">1080p</option><option :value="1440">1440p</option><option :value="2160">2160p</option>
+                </select>
+                <p class="hint">Anime4K ทำงานที่ความละเอียดต้นฉบับ แล้วย่อ/ขยายเป็นขนาดนี้ทีหลัง</p>
+              </div>
+              <div class="cfg-section">
+                <h3>เข้ารหัส (HEVC 10-bit)</h3>
+                <div class="field-row">
+                  <label>Encoder <select v-model="a4k.encoder"><option value="auto">อัตโนมัติ</option><option value="nvenc">NVENC</option><option value="x265">x265 (CPU)</option></select></label>
+                  <label>CQ <input type="number" min="0" max="51" v-model.number="a4k.cq" class="num"></label>
+                  <label v-if="a4k.encoder !== 'x265'">Preset <select v-model="a4k.preset"><option v-for="n in 7" :key="n" :value="'p' + n">p{{n}}</option></select></label>
+                </div>
+                <p class="hint">CQ ต่ำ = คุณภาพสูง ไฟล์ใหญ่ · 19 ใกล้เคียงต้นฉบับ · เสียง ซับ ฟอนต์ และ chapter คัดลอกจากต้นฉบับทั้งหมด</p>
+              </div>
+              <div class="cfg-section">
+                <h3>หลังเสร็จ</h3>
+                <label class="check"><input type="checkbox" v-model="a4k.upload"> อัปโหลดขึ้น Drive</label>
+                <label class="check" :class="{off: !a4k.upload}"><input type="checkbox" v-model="a4k.keepLocal" :disabled="!a4k.upload"> เก็บไฟล์ไว้ในเครื่องหลังอัปโหลด</label>
+                <p class="hint">ผลลัพธ์อยู่ในโฟลเดอร์ anime4k/ ของแท็บไฟล์ ชื่อเดิม นามสกุล .mkv แปลง HLS ต่อได้จากแท็บไฟล์</p>
+              </div>
+            </div>
+            <button class="wide" @click="startAnime4K" :disabled="!a4kFiles.length || health?.anime4k === false">เริ่ม Anime4K {{a4kFiles.length}} ไฟล์</button>
           </aside>
         </div>
       </main>

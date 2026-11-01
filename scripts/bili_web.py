@@ -43,6 +43,7 @@ HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PULL = os.path.join(HERE, "scripts", "pull.sh")
 BILI_PULL = os.path.join(HERE, "scripts", "bili_pull.py")
 PROCESS_MEDIA = os.path.join(HERE, "scripts", "process_media.py")
+ANIME4K_UPSCALE = os.path.join(HERE, "scripts", "anime4k_upscale.py")
 UPLOAD_MEDIA = os.path.join(HERE, "scripts", "upload_media.py")
 TORRENT_DOWNLOAD = os.path.join(HERE, "scripts", "torrent_download.py")
 REMOTE_FETCH = os.path.join(HERE, "scripts", "remote_fetch.py")
@@ -201,6 +202,74 @@ HLS_OPTION_KEYS = {
     "audio_channels", "audio_bitrate", "segment_seconds", "poster_seconds",
     "gpu_tonemap", "copy_audio", "upload", "keep_local", "subtitles",
 }
+
+
+# Anime4K restore (anime4k_upscale.py): shader model, encoder and what follows.
+ANIME4K_MODELS = ("M", "L", "VL", "UL", "Soft_M", "Soft_L", "Soft_VL")
+ANIME4K_OPTION_KEYS = {"model", "clamp_highlights", "strength", "cq", "preset", "encoder", "height", "upload", "keep_local"}
+
+
+def anime4k_config(body):
+    """Validated Anime4K options from a request body (raises ValueError)."""
+    config = {key: body[key] for key in ANIME4K_OPTION_KEYS if key in body}
+    config["model"] = str(config.get("model") or "VL")
+    if config["model"] not in ANIME4K_MODELS:
+        raise ValueError(f"unknown Anime4K model: {config['model']}")
+    config["clamp_highlights"] = bool(config.get("clamp_highlights", True))
+    try:
+        config["cq"] = int(config.get("cq") or 19)
+        config["height"] = int(config.get("height") or 0)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("cq and height must be numbers") from exc
+    try:
+        config["strength"] = round(float(config.get("strength", 1.0)), 3)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("strength must be a number") from exc
+    if not 0 <= config["strength"] <= 2:
+        raise ValueError("strength must be between 0 and 2 (0-200%)")
+    if not 0 <= config["cq"] <= 51:
+        raise ValueError("cq must be between 0 and 51")
+    if config["height"] and config["height"] not in (720, 1080, 1440, 2160):
+        raise ValueError("height must be 720, 1080, 1440 or 2160")
+    if str(config.get("preset") or "p6") not in ("p1", "p2", "p3", "p4", "p5", "p6", "p7"):
+        raise ValueError("preset must be p1..p7")
+    if str(config.get("encoder") or "auto") not in ("auto", "nvenc", "x265"):
+        raise ValueError("encoder must be auto, nvenc or x265")
+    config["upload"] = bool(config.get("upload"))
+    config["keep_local"] = bool(config.get("keep_local"))
+    return config
+
+
+def anime4k_available():
+    """PyTorch is what the Anime4K worker needs; checked without importing it."""
+    import importlib.util
+    return importlib.util.find_spec("torch") is not None
+
+
+def enqueue_anime4k(body):
+    """Queue an Anime4K restore of downloaded files in the convert lane."""
+    files = [str(item) for item in (body.get("files") or []) if item]
+    if not files:
+        raise ValueError("no files selected")
+    for path in files:
+        resolved = os.path.realpath(path)
+        if not resolved.startswith(DOWNLOADS_DIR + os.sep) or not os.path.isfile(resolved):
+            raise ValueError(f"invalid downloaded file: {path}")
+    config = anime4k_config(body)
+    config["files"] = [os.path.realpath(path) for path in files]
+    job = secrets.token_hex(8)
+    state_path = os.path.join(JOBS_DIR, job + ".json")
+    config_path = os.path.join(JOBS_DIR, job + ".config.json")
+    with open(config_path, "w", encoding="utf-8") as f:
+        json.dump(config, f, ensure_ascii=False, indent=2)
+    with open(state_path, "w", encoding="utf-8") as f:
+        json.dump({"phase": "queued", "status": "queued", "files": config["files"]}, f, ensure_ascii=False, indent=2)
+    with open(os.path.join(JOBS_DIR, job + ".meta.json"), "w", encoding="utf-8") as f:
+        json.dump({"job": job, "kind": "anime4k", "name": os.path.basename(config["files"][0]),
+                   "created": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()), **config},
+                  f, ensure_ascii=False, indent=2)
+    queue.submit(job, "convert", [sys.executable, ANIME4K_UPSCALE, config_path, state_path])
+    return job
 
 
 def stop_process_group(process, timeout=10):
@@ -569,6 +638,18 @@ def on_job_complete(item, code):
             append_log(item, f"queued upload job {child} ({len(files)} video file(s))")
         except Exception as exc:
             append_log(item, f"could not queue upload: {exc}")
+        return
+    if item["lane"] == "convert" and meta.get("kind") == "anime4k":
+        # Restored videos are ordinary files: upload them like originals, and
+        # drop the local copy afterwards unless asked to keep it.
+        outputs = read_json(item["state"]).get("outputs") or []
+        if meta.get("upload") and outputs:
+            try:
+                child = enqueue_upload(outputs, "source", parent_job=item["job"], remove_source=not meta.get("keep_local"))
+                queue._state(item, upload_job=child)
+                append_log(item, f"queued upload job {child} ({len(outputs)} file(s))")
+            except Exception as exc:
+                append_log(item, f"could not queue upload: {exc}")
         return
     if item["lane"] == "upload" and meta.get("upload_kind") == "hls" and meta.get("parent_job"):
         parent = read_json(os.path.join(JOBS_DIR, meta["parent_job"] + ".meta.json")).get("pipeline")
@@ -1037,6 +1118,8 @@ class H(BaseHTTPRequestHandler):
         "/api/jobs": "handle_jobs",
         "/api/retry": "handle_retry",
         "/api/process": "handle_process",
+        "/api/anime4k": "handle_anime4k",
+        "/api/anime4k/preview": "handle_anime4k_preview",
         "/api/upload": "handle_upload",
         "/api/probe": "handle_probe",
         "/api/files/downloads": "handle_list_downloads",
@@ -1421,6 +1504,46 @@ class H(BaseHTTPRequestHandler):
             return self._send(400, json.dumps({"error": str(exc)}))
         self._send(200, json.dumps({"job": created[0], "jobs": created}))
 
+    def handle_anime4k(self, body):
+        if TRANSFER_ONLY:
+            return self._send(403, json.dumps({"error": "Anime4K is disabled in transfer-only mode"}))
+        # One job per file, like HLS: each takes its own GPU and uploads when done.
+        files = [str(item) for item in (body.get("files") or []) if item]
+        try:
+            anime4k_config(body)
+            created = [enqueue_anime4k({**body, "files": [path]}) for path in files] if files else [enqueue_anime4k(body)]
+        except ValueError as exc:
+            return self._send(400, json.dumps({"error": str(exc)}))
+        self._send(200, json.dumps({"job": created[0], "jobs": created}))
+
+    def handle_anime4k_preview(self, body):
+        """One frame before/after, rendered by the worker in --preview mode."""
+        if TRANSFER_ONLY:
+            return self._send(403, json.dumps({"error": "Anime4K is disabled in transfer-only mode"}))
+        path = os.path.realpath(str(body.get("path") or ""))
+        if not path.startswith(DOWNLOADS_DIR + os.sep) or not os.path.isfile(path):
+            return self._send(400, json.dumps({"error": "invalid downloaded file"}))
+        try:
+            config = anime4k_config(body)
+            seconds = max(0.0, float(body.get("seconds") or 0))
+        except (TypeError, ValueError) as exc:
+            return self._send(400, json.dumps({"error": str(exc)}))
+        command = [sys.executable, ANIME4K_UPSCALE, "--preview", path, f"{seconds:.3f}", config["model"],
+                   "1" if config["clamp_highlights"] else "0", str(config["height"] or "")]
+        try:
+            result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                                    timeout=180, env={"PYTHONIOENCODING": "utf-8", **os.environ})
+        except subprocess.TimeoutExpired:
+            return self._send(504, json.dumps({"error": "preview timed out"}))
+        if result.returncode != 0:
+            lines = [line for line in (result.stderr or "").splitlines() if line.strip()]
+            return self._send(422, json.dumps({"error": lines[-1] if lines else f"preview failed ({result.returncode})"}))
+        try:
+            data = json.loads(result.stdout.strip().splitlines()[-1])
+        except (ValueError, IndexError):
+            return self._send(500, json.dumps({"error": "preview returned no image"}))
+        self._send(200, json.dumps(data))
+
     # ---- Drive queue (rclone remote) ----
 
     def handle_remote_list(self, body):
@@ -1741,6 +1864,7 @@ class H(BaseHTTPRequestHandler):
             "active_jobs": active,
             "convert_gpus": queue.convert_gpus,
             "transfer_only": TRANSFER_ONLY,
+            "anime4k": anime4k_available(),
         }))
 
     def handle_probe(self, body):
@@ -1909,6 +2033,14 @@ class H(BaseHTTPRequestHandler):
                 return self._send(403, json.dumps({"error": "HLS conversion is disabled in transfer-only mode"}))
             try:
                 new_job = enqueue_process(meta, pipeline=meta.get("pipeline"))
+            except ValueError as exc:
+                return self._send(400, json.dumps({"error": str(exc)}))
+            return self._send(200, json.dumps({"job": new_job}))
+        if meta.get("kind") == "anime4k":
+            if TRANSFER_ONLY:
+                return self._send(403, json.dumps({"error": "Anime4K is disabled in transfer-only mode"}))
+            try:
+                new_job = enqueue_anime4k(meta)
             except ValueError as exc:
                 return self._send(400, json.dumps({"error": str(exc)}))
             return self._send(200, json.dumps({"job": new_job}))

@@ -268,6 +268,60 @@ const HlsConfig = {
 // --- page ------------------------------------------------------------------------
 const BILI_DEFAULTS = { quality: 'auto', codec: 'AVC/H.264', audio_quality: 'auto', container: 'mp4', subtitle: false, redownload: false }
 const VIDEO = /\.(mp4|mkv|mov|webm|m4v|avi|ts)$/i
+// Anime4K restore (anime4k_upscale.py on the server's GPU). Models are the
+// Anime4K v4 Restore CNNs; VL is what mpv's "Mode A (HQ)" preset uses.
+const A4K_MODELS = [
+  ['M', 'M', 'เร็ว คมน้อย'], ['L', 'L', 'เร็ว'], ['VL', 'VL', 'แนะนำ'], ['UL', 'UL', 'คมสุด ช้าสุด'],
+  ['Soft_M', 'Soft M', 'นุ่ม เร็ว'], ['Soft_L', 'Soft L', 'นุ่ม'], ['Soft_VL', 'Soft VL', 'นุ่ม คุณภาพสูง'],
+]
+const A4K_DEFAULTS = { model: 'VL', clamp: true, strength: 100, height: 0, cq: 19, preset: 'p6', encoder: 'auto', upload: false, keepLocal: false }
+const A4K_STRENGTHS = [[50, 'อ่อน'], [100, 'มาตรฐาน'], [130, 'คม'], [160, 'คมมาก']]
+
+// The preview shows source + strength * (anime4k - source), the same blend the
+// encode applies, computed in a canvas so the slider updates without a request.
+const A4kCompare = {
+  props: { before: String, after: String, strength: Number, label: String },
+  data() { return { split: 50, zoom: 1, pixels: null, width: 0, height: 0 } },
+  watch: { after() { this.load() }, strength() { this.draw() } },
+  mounted() { this.load() },
+  methods: {
+    async load() {
+      const read = src => new Promise((resolve, reject) => { const img = new Image(); img.onload = () => resolve(img); img.onerror = reject; img.src = src })
+      const [a, b] = await Promise.all([read(this.before), read(this.after)])
+      const grab = img => { const c = document.createElement('canvas'); c.width = img.naturalWidth; c.height = img.naturalHeight; const x = c.getContext('2d'); x.drawImage(img, 0, 0); return x.getImageData(0, 0, c.width, c.height).data }
+      this.width = a.naturalWidth; this.height = a.naturalHeight
+      this.pixels = { before: grab(a), after: grab(b) }
+      this.$nextTick(() => this.draw())
+    },
+    draw() {
+      const canvas = this.$refs.canvas
+      if (!canvas || !this.pixels) return
+      canvas.width = this.width; canvas.height = this.height
+      const ctx = canvas.getContext('2d'), out = ctx.createImageData(this.width, this.height)
+      const s = this.strength / 100, a = this.pixels.before, b = this.pixels.after, o = out.data
+      for (let i = 0; i < o.length; i += 4) {
+        o[i] = a[i] + s * (b[i] - a[i]); o[i + 1] = a[i + 1] + s * (b[i + 1] - a[i + 1]); o[i + 2] = a[i + 2] + s * (b[i + 2] - a[i + 2]); o[i + 3] = 255
+      }
+      ctx.putImageData(out, 0, 0)
+    },
+  },
+  template: `
+    <div class="compare-wrap">
+      <div class="compare-tools">
+        <span class="muted">ซูม</span>
+        <button v-for="z in [1, 2, 3]" :key="z" class="ghost small" :class="{on: zoom === z}" @click="zoom = z">{{z}}×</button>
+        <span class="muted grow-hint">{{zoom > 1 ? 'เลื่อนภาพเพื่อดูส่วนอื่น' : ''}}</span>
+      </div>
+      <div class="compare-scroll">
+        <div class="compare" :style="{'--split': split + '%', width: zoom * 100 + '%'}">
+          <img :src="before" alt="ต้นฉบับ">
+          <canvas ref="canvas" class="after"></canvas>
+          <span class="compare-label left">ต้นฉบับ</span><span class="compare-label right">{{label}}</span>
+        </div>
+      </div>
+      <input type="range" min="0" max="100" v-model.number="split" class="split-range" aria-label="เลื่อนเทียบก่อน/หลัง">
+    </div>`,
+}
 const REMOTE_PROBE_SAMPLE = 3
 
 createApp({
@@ -289,6 +343,10 @@ createApp({
     remote: { root: '', path: '', items: [], selected: [], sizes: {}, busy: false, error: '', loaded: false, deleteSource: false, probes: {}, probing: false,
       mode: Shared.load('studio-remote-mode', 'hls') },
     convertDeleteRemote: false,
+    A4K_MODELS, A4K_STRENGTHS, a4kFiles: [], a4kProbe: [],
+    a4k: { ...A4K_DEFAULTS, ...Shared.load('studio-anime4k', {}) },
+    // seconds: where the frame comes from; split: the before/after divider in %.
+    a4kPreview: { path: '', seconds: 120, busy: false, before: '', after: '', info: '', key: '' },
     remoteProbeTimer: null, remoteSort: Shared.load('studio-remote-sort', 'name'),
     files: [], selectedFiles: [], fileSearch: '', fileSort: 'modified', filesLoadedAt: 0, uploads: [],
     convertFiles: [], probe: [], probeBusy: false, inspected: [],
@@ -306,7 +364,7 @@ createApp({
       const gpus = this.health?.convert_gpus || []
       return [
         { id: 'download', name: 'ดาวน์โหลด', hint: 'Bilibili · BitTorrent · Drive' },
-        { id: 'convert', name: 'แปลง HLS', hint: gpus.length ? `GPU ${gpus.join(', ')} · พร้อมกัน ${gpus.length} งาน` : 'ทีละงาน' },
+        { id: 'convert', name: 'แปลง HLS · Anime4K', hint: gpus.length ? `GPU ${gpus.join(', ')} · พร้อมกัน ${gpus.length} งาน` : 'ทีละงาน' },
         { id: 'upload', name: 'อัปโหลด', hint: 'Google Drive' },
       ].map(lane => ({
         ...lane,
@@ -376,6 +434,9 @@ createApp({
     allFilesSelected() { return this.visibleFiles.length > 0 && this.visibleFiles.every(f => this.selectedFiles.includes(f.path)) },
     selectedFilesSize() { const chosen = new Set(this.selectedFiles); return this.files.reduce((n, f) => n + (chosen.has(f.path) ? f.size : 0), 0) },
     selectedVideos() { return this.selectedFiles.filter(p => VIDEO.test(p)) },
+    // What the shown preview was rendered with; strength is blended live, the rest needs a new render.
+    a4kPreviewKey() { const a = this.a4k, p = this.a4kPreview; return [p.path, p.seconds, a.model, a.clamp, a.height].join('|') },
+    a4kPreviewStale() { return !!this.a4kPreview.after && this.a4kPreview.key !== this.a4kPreviewKey },
   },
   watch: {
     view(value) {
@@ -390,6 +451,7 @@ createApp({
     biliOptions: { deep: true, handler(value) { Shared.save('studio-bili-options', { ...value, redownload: false }) } },
     torrentUpload: { deep: true, handler(value) { Shared.save('studio-torrent-upload', value) } },
     config: { deep: true, handler(value) { Shared.save('studio-hls', value) } },
+    a4k: { deep: true, handler(value) { Shared.save('studio-anime4k', value) } },
   },
   methods: {
     size: Shared.size, clock: Shared.clock, bitrate: Shared.bitrate,
@@ -694,6 +756,55 @@ createApp({
       } catch (error) { this.fail(error) }
     },
 
+    // --- anime4k ------------------------------------------------------------
+    async openAnime4K(paths) {
+      const videos = paths.filter(p => VIDEO.test(p))
+      if (!videos.length) { this.notify('เลือกไฟล์วิดีโอก่อน', 'error'); return }
+      if (videos.length !== paths.length) this.notify('ข้ามไฟล์ที่ไม่ใช่วิดีโอ', 'info')
+      this.a4kFiles = videos
+      this.a4kPreview = { ...this.a4kPreview, path: videos[0], before: '', after: '', info: '' }
+      this.view = 'anime4k'
+      await this.probeAnime4K()
+    },
+    async probeAnime4K() {
+      if (!this.a4kFiles.length) { this.a4kProbe = []; return }
+      this.probeBusy = true
+      try {
+        this.a4kProbe = await this.api('/api/probe', { paths: this.a4kFiles.slice(0, 10) })
+        // A frame from a third of the way in is usually a scene, not the opening.
+        const first = this.a4kProbe[0]
+        if (first?.duration && !this.a4kPreview.before) this.a4kPreview.seconds = Math.round(+first.duration / 3)
+      } catch (error) { this.fail(error) } finally { this.probeBusy = false }
+    },
+    removeAnime4KFile(path) {
+      this.a4kFiles = this.a4kFiles.filter(p => p !== path)
+      if (this.a4kPreview.path === path) this.a4kPreview = { ...this.a4kPreview, path: this.a4kFiles[0] || '', before: '', after: '' }
+      this.probeAnime4K()
+    },
+    a4kBody() {
+      const a = this.a4k
+      return { model: a.model, clamp_highlights: a.clamp, strength: (+a.strength || 0) / 100, height: +a.height || 0, cq: +a.cq || 19, preset: a.preset,
+        encoder: a.encoder, upload: a.upload, keep_local: a.keepLocal }
+    },
+    async previewAnime4K() {
+      const p = this.a4kPreview
+      if (!p.path || p.busy) return
+      p.busy = true
+      try {
+        const r = await this.api('/api/anime4k/preview', { path: p.path, seconds: +p.seconds || 0, ...this.a4kBody() })
+        Object.assign(p, { before: r.before, after: r.after, key: this.a4kPreviewKey, info: `${r.width}×${r.height} · ${r.device === 'cuda' ? 'GPU' : 'CPU'} ${r.ms} ms` })
+      } catch (error) { this.fail(error) } finally { p.busy = false }
+    },
+    async startAnime4K() {
+      if (!this.a4kFiles.length) return
+      try {
+        const r = await this.api('/api/anime4k', { files: this.a4kFiles, ...this.a4kBody() })
+        this.a4kFiles = []; this.a4kProbe = []
+        this.a4kPreview = { ...this.a4kPreview, path: '', before: '', after: '', info: '' }
+        this.queued(r.job, r.jobs?.length > 1 ? `เพิ่ม ${r.jobs.length} ไฟล์เข้าคิว Anime4K` : 'เริ่ม Anime4K แล้ว')
+      } catch (error) { this.fail(error) }
+    },
+
     // --- refresh loop -------------------------------------------------------
     async refresh(force = false) {
       this.now = Date.now() + this.clockSkew
@@ -710,6 +821,7 @@ createApp({
     this.refresh(true)
     if (this.view === 'files') this.loadFiles()
     if (this.view === 'convert' && !this.convertFiles.length) this.view = 'files'
+    if (this.view === 'anime4k' && !this.a4kFiles.length) this.view = 'files'
     this.timer = setInterval(() => this.refresh(), 2000)
   },
   beforeUnmount() { clearInterval(this.timer) },
@@ -719,4 +831,5 @@ createApp({
   .component('log-drawer', Shared.LogDrawer)
   .component('hls-config', HlsConfig)
   .component('chapter-markers', ChapterMarkers)
+  .component('a4k-compare', A4kCompare)
   .mount('#studio')

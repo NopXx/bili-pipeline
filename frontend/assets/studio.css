@@ -102,3 +102,24 @@
   .workspace,.workspace.single{grid-template-columns:minmax(0,1fr)}
   .sticky{position:static}
 }
+
+/* Anime4K: before/after frame (canvas blends the chosen strength) with a divider and zoom */
+.a4k-preview{display:flex;flex-direction:column;gap:8px;margin-bottom:14px}
+.a4k-preview .num,.field-row .num{width:72px}
+.inline{display:flex;align-items:center;gap:6px;font-size:13px;color:var(--muted);white-space:nowrap}
+.compare-wrap{display:flex;flex-direction:column;gap:6px}
+.compare-tools{display:flex;align-items:center;gap:6px;font-size:13px}
+.compare-tools .on,.sub-actions .on{border-color:var(--blue);color:var(--text);background:#4f8cff1a}
+.grow-hint{margin-left:auto;font-size:12px}
+.compare-scroll{overflow:auto;border-radius:10px;background:#000;max-height:70vh}
+.compare{position:relative;line-height:0;user-select:none}
+.compare img,.compare canvas{width:100%;height:auto;display:block}
+.compare canvas.after{position:absolute;inset:0;clip-path:inset(0 0 0 var(--split))}
+.compare::after{content:"";position:absolute;top:0;bottom:0;left:var(--split);width:2px;margin-left:-1px;background:#fff;box-shadow:0 0 6px #0008;pointer-events:none}
+.compare-label{position:absolute;top:8px;font-size:12px;line-height:1.4;padding:2px 8px;border-radius:6px;background:#000a;color:#fff;pointer-events:none}
+.compare-label.left{left:8px}
+.compare-label.right{right:8px}
+.split-range{width:100%}
+.strength-value{float:right;color:var(--text);letter-spacing:0;font-size:13px}
+.field-row{display:flex;flex-wrap:wrap;gap:10px}
+.field-row label{display:flex;align-items:center;gap:6px;font-size:13px;color:var(--muted)}
