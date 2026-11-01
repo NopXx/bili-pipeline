@@ -11,7 +11,7 @@ import threading
 import time
 
 
-LANES = ("inspect", "download", "convert", "upload")
+LANES = ("inspect", "download", "convert", "upload", "subtitle")
 ACTIVE = {"queued", "running", "paused"}
 
 

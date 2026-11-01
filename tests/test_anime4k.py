@@ -67,6 +67,19 @@ class ModelTests(unittest.TestCase):
         self.assertLessEqual(((a >> 6) - (b >> 6))[: width * height].abs().max().item(), 1)
 
 
+class WorkerCommandTests(unittest.TestCase):
+    def test_encoders_interleave_strictly(self):
+        # Without this the muxer writes seconds of copied audio before the first
+        # (slower) video frame, and VLC drops every frame: sound, no picture.
+        import anime4k_upscale
+        video = {"index": 0, "codec_type": "video", "disposition": {"default": 1}, "tags": {}}
+        info = {"streams": [video, {"index": 1, "codec_type": "audio", "disposition": {"default": 1}}]}
+        command = anime4k_upscale.encoder_command(Path("in.mkv"), info, video, (1920, 1080), "24000/1001", {}, "nvenc",
+                                                  Path("out.mkv"))
+        self.assertEqual(command[command.index("-max_interleave_delta") + 1], "0")
+        self.assertIn("-max_interleave_delta", anime4k_upscale.INTERLEAVE)
+
+
 class WebTests(unittest.TestCase):
     def load_web(self, directory):
         spec = importlib.util.spec_from_file_location("anime4k_test_web", SCRIPTS / "bili_web.py")

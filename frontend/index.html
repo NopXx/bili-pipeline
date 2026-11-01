@@ -201,7 +201,7 @@
               <div class="note-bad" v-if="remote.error">{{remote.error}}</div>
               <div class="files">
                 <div class="row" v-if="remote.path" @click="loadRemote(remoteCrumbs.at(-2).path)"><span class="name">⬆ ย้อนกลับ</span></div>
-                <template v-for="f in remoteItems" :key="f.path">
+                <template v-for="f in remoteItems" :key="f.key">
                   <div class="row" v-if="f.dir" @click="loadRemote(f.path)"><span>📁</span><span class="name">{{f.name}}</span></div>
                   <label class="row" v-else :class="{off: !f.video}">
                     <input type="checkbox" :value="f.path" v-model="remote.selected" :disabled="!f.video">
@@ -260,8 +260,38 @@
               <option value="modified">ใหม่สุดก่อน</option><option value="size">ใหญ่สุดก่อน</option><option value="name">ชื่อ A–Z</option>
             </select>
             <button class="ghost small" @click="loadFiles">รีเฟรช</button>
-            <button class="small" @click="chooseLocalFiles">จากเครื่อง</button>
+            <button class="ghost small" :class="{on: importer.open}" @click="toggleImporter" title="ลิงก์ไฟล์จากโฟลเดอร์ในเครื่องเซิร์ฟเวอร์ ไม่คัดลอก">นำเข้าจากโฟลเดอร์</button>
+            <button class="small" @click="chooseLocalFiles" title="อัปโหลดผ่านเบราว์เซอร์ (คัดลอกไฟล์)">จากเครื่อง</button>
             <input ref="localInput" type="file" multiple accept=".mkv,.mp4,.mov,.webm,.m4v,.avi,.ts,.srt,.ass,.ssa,.vtt" @change="uploadLocalFiles" hidden>
+          </div>
+          <div class="importer" v-if="importer.open">
+            <div class="toolbar">
+              <button class="ghost small" @click="loadImport(importer.parent)" :disabled="!importer.parent || importer.busy" aria-label="โฟลเดอร์แม่">↑</button>
+              <input v-model="importer.path" class="filter grow" placeholder="เช่น D:\movie\Toriko [TH-Mux]\SS2 หรือ /content/drive/MyDrive/anime" @keyup.enter="loadImport(importer.path)">
+              <button class="small" @click="loadImport(importer.path)" :disabled="importer.busy"><span class="spinner" v-if="importer.busy"></span>เปิด</button>
+            </div>
+            <p class="hint">นำเข้าแบบ hardlink: ไฟล์ปรากฏในแท็บนี้ใต้ imported/ โดยไม่คัดลอกข้อมูล จึงไม่กินพื้นที่เพิ่ม · ต้นฉบับไม่ถูกแก้ · ลบในแท็บนี้ = ลบแค่ลิงก์ ต้นฉบับยังอยู่ · ใช้ได้เมื่ออยู่ไดรฟ์/ระบบไฟล์เดียวกับโฟลเดอร์ดาวน์โหลด</p>
+            <p class="note-bad" v-if="importer.error">{{importer.error}}</p>
+            <p class="note-bad" v-else-if="importer.insideDownloads">โฟลเดอร์นี้อยู่ในโฟลเดอร์ดาวน์โหลดอยู่แล้ว ไม่ต้องนำเข้า</p>
+            <div class="import-dirs" v-if="importer.dirs.length">
+              <button class="ghost small" v-for="d in importer.dirs" :key="d.path" @click="loadImport(d.path)">📁 {{d.name}}</button>
+            </div>
+            <template v-if="importer.files.length">
+              <div class="toolbar">
+                <label class="check"><input type="checkbox" :checked="importer.selected.length === importer.files.length" @change="importSelectAll($event.target.checked)"> ทั้งหมด {{importer.files.length}} ไฟล์</label>
+                <label class="check" v-if="importer.files.some(f => !f.linkable)"><input type="checkbox" v-model="importer.copy"> ไฟล์ที่อยู่คนละไดรฟ์: คัดลอกแทน (ใช้พื้นที่)</label>
+                <button class="small" style="margin-left:auto" @click="runImport" :disabled="!importer.selected.length || importer.busy || importer.insideDownloads">นำเข้า {{importer.selected.length}} ไฟล์</button>
+              </div>
+              <div class="files import-files">
+                <label class="row" v-for="f in importer.files" :key="f.path" :class="{off: !f.linkable && !importer.copy}">
+                  <input type="checkbox" :value="f.path" v-model="importer.selected">
+                  <span class="name">{{f.name}}</span>
+                  <span class="when">{{f.linkable ? 'ลิงก์ได้' : 'คนละไดรฟ์'}}</span>
+                  <span class="size">{{size(f.size)}}</span>
+                </label>
+              </div>
+            </template>
+            <div class="empty small" v-else-if="!importer.busy && !importer.error">ไม่มีไฟล์วิดีโอ/ซับในโฟลเดอร์นี้</div>
           </div>
           <div class="uploads" v-if="uploads.length">
             <div class="upload-row" v-for="u in uploads" :key="u.id">
@@ -274,10 +304,27 @@
             <span>เลือก {{selectedFiles.length}} ไฟล์ · {{size(selectedFilesSize)}}</span>
             <button class="small" @click="openConverter(selectedFiles)" :disabled="!selectedVideos.length">แปลง HLS</button>
             <button class="ghost small" @click="openAnime4K(selectedFiles)" :disabled="!selectedVideos.length">Anime4K</button>
+            <button class="ghost small" :class="{on: pgs.open}" @click="pgs.open = !pgs.open" :disabled="!selectedVideos.length">PGS → SRT</button>
             <button class="ghost small" @click="inspectSelected" :disabled="probeBusy"><span class="spinner dim" v-if="probeBusy"></span>ตรวจไฟล์</button>
             <button class="ghost small" @click="uploadSource">อัปโหลดต้นฉบับ</button>
             <button class="ghost small" @click="renameFile" v-if="selectedFiles.length === 1">เปลี่ยนชื่อ</button>
             <button class="danger small" @click="deleteFiles">ลบ</button>
+          </div>
+          <div class="pgs-panel" v-if="pgs.open && selectedVideos.length">
+            <p class="note-bad" v-if="health && health.ocr === null">เครื่องนี้ไม่มี Tesseract จึงแปลง PGS ไม่ได้ (ติดตั้ง tesseract-ocr และโมเดลภาษา เช่น tesseract-ocr-tha)</p>
+            <div class="field-row">
+              <label>ภาษา OCR
+                <select v-model="pgs.lang">
+                  <option value="">ตามภาษาของแต่ละแทร็ก</option>
+                  <option v-for="l in (health?.ocr || []).filter(l => l !== 'osd')" :key="l" :value="l">{{l}}</option>
+                </select>
+              </label>
+            </div>
+            <label class="check"><input type="checkbox" v-model="pgs.mux"> ใส่ SRT กลับเข้าไฟล์ MKV</label>
+            <label class="check" :class="{off: !pgs.mux}"><input type="checkbox" v-model="pgs.dropPgs" :disabled="!pgs.mux"> เอาแทร็ก PGS เดิมออก</label>
+            <p class="hint">อ่านซับภาพ (PGS/Blu-ray) ทุกแทร็กด้วย OCR เป็น SRT · ผลลัพธ์อยู่ในโฟลเดอร์ srt/ ของแท็บไฟล์ (.srt ทุกแทร็ก{{pgs.mux ? ' + .mkv ที่มีซับ SRT' : ''}}) · ซับ SRT ใช้กับเว็บ/HLS ได้ ซับ PGS ใช้ไม่ได้ · ภาษาไทยอาจพลาดวรรณยุกต์บางตัว ควรตรวจก่อนใช้</p>
+            <p class="hint" v-if="health?.ocr">โมเดลที่มี: {{health.ocr.filter(l => l !== 'osd').join(', ') || 'ไม่มี'}}</p>
+            <button class="small" @click="startPgs" :disabled="health?.ocr === null">เริ่มแปลง {{selectedVideos.length}} ไฟล์</button>
           </div>
           <div class="files">
             <label class="row" v-for="file in visibleFiles" :key="file.path">
@@ -430,10 +477,14 @@
               <div class="cfg-section">
                 <h3>เข้ารหัส (HEVC 10-bit)</h3>
                 <div class="field-row">
+                  <label>Engine <select v-model="a4k.engine"><option value="auto">อัตโนมัติ</option><option value="libplacebo">libplacebo (Vulkan)</option><option value="pytorch">PyTorch (CUDA)</option></select></label>
+                </div>
+                <div class="field-row">
                   <label>Encoder <select v-model="a4k.encoder"><option value="auto">อัตโนมัติ</option><option value="nvenc">NVENC</option><option value="x265">x265 (CPU)</option></select></label>
                   <label>CQ <input type="number" min="0" max="51" v-model.number="a4k.cq" class="num"></label>
                   <label v-if="a4k.encoder !== 'x265'">Preset <select v-model="a4k.preset"><option v-for="n in 7" :key="n" :value="'p' + n">p{{n}}</option></select></label>
                 </div>
+                <p class="hint">อัตโนมัติ: ใช้ libplacebo ถ้าเครื่องมี Vulkan (เร็วกว่า ~3 เท่า เช่น การ์ดจอบนเครื่องตัวเอง) ไม่งั้นใช้ PyTorch (Colab/Kaggle) · ผลลัพธ์เหมือนกัน</p>
                 <p class="hint">CQ ต่ำ = คุณภาพสูง ไฟล์ใหญ่ · 19 ใกล้เคียงต้นฉบับ · เสียง ซับ ฟอนต์ และ chapter คัดลอกจากต้นฉบับทั้งหมด</p>
               </div>
               <div class="cfg-section">

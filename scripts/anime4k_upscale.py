@@ -7,8 +7,10 @@
 The preview's "after" is at strength 1; the page blends it with "before" for
 any strength, which is exactly what the encode does (see Anime4KRestore).
 
-The Anime4K GLSL shaders run in PyTorch (anime4k_torch.py), so this needs CUDA
-but no Vulkan/libplacebo, which Colab and Kaggle do not have. One ffmpeg
+Two engines run the same Anime4K GLSL shaders. Where ffmpeg has libplacebo and
+a Vulkan device (a desktop GPU), one ffmpeg does it all through mpv's own
+renderer, about 3x faster. Elsewhere (Colab, Kaggle: CUDA but no Vulkan) the
+shaders run in PyTorch (anime4k_torch.py): one ffmpeg
 decodes the source to raw P010 frames (NVDEC when it can), the GPU restores
 them, and a second ffmpeg encodes the video (NVENC, else x265) while copying
 every other stream of the source (audio, subtitles, fonts, chapters) as-is,
@@ -37,6 +39,11 @@ MODELS = {
     "Soft_M": "Anime4K_Restore_CNN_Soft_M.glsl", "Soft_L": "Anime4K_Restore_CNN_Soft_L.glsl",
     "Soft_VL": "Anime4K_Restore_CNN_Soft_VL.glsl",
 }
+# Copied audio is ready at once while the video still waits on Anime4K and the
+# encoder, so by default the muxer gives up waiting after 10 s and writes
+# seconds of audio first. VLC then takes every video frame as late and drops
+# it (sound, no picture). 0 = always interleave strictly by timestamp.
+INTERLEAVE = ["-max_interleave_delta", "0"]
 DISPOSITIONS = ("default", "dub", "original", "comment", "lyrics", "karaoke", "forced",
                 "hearing_impaired", "visual_impaired", "captions", "descriptions")
 
@@ -145,7 +152,7 @@ def encoder_command(source, info, video, size, fps, config, encoder, output):
                 "-i", str(source),
                 # the new video, then every source stream except its own (non-cover) video
                 "-map", "0:v:0", "-map", "1", "-map", "-1:V", "-map_metadata", "1", "-map_chapters", "1",
-                "-c", "copy"]
+                "-c", "copy", *INTERLEAVE]
     cq = str(int(config.get("cq") or 19))
     if encoder == "nvenc":
         command += ["-c:v:0", "hevc_nvenc", "-preset", str(config.get("preset") or "p6"), "-profile:v", "main10",
@@ -312,6 +319,114 @@ def run_file(source, output, config, model, device, dtype, state_path, index, co
             partial.unlink()
 
 
+# --------------------------------------------------------------- libplacebo ---
+_LIBPLACEBO = None
+
+
+def libplacebo_available():
+    """True when this ffmpeg has the libplacebo filter and a working Vulkan device."""
+    global _LIBPLACEBO
+    if _LIBPLACEBO is None:
+        test = subprocess.run(["ffmpeg", "-v", "error", "-nostdin", "-init_hw_device", "vulkan", "-f", "lavfi",
+                               "-i", "color=s=64x64:d=0.1", "-vf", "libplacebo", "-f", "null", "-"],
+                              capture_output=True, timeout=60, check=False)
+        _LIBPLACEBO = test.returncode == 0
+    return _LIBPLACEBO
+
+
+def pick_engine(choice):
+    """'libplacebo' (mpv's own renderer, about 3x faster where Vulkan exists, e.g. a
+    desktop GPU) or 'pytorch' (CUDA only: Colab, Kaggle). 'auto' prefers libplacebo."""
+    if choice == "libplacebo" and not libplacebo_available():
+        raise RuntimeError("libplacebo/Vulkan is not available in this ffmpeg")
+    if choice in ("libplacebo", "pytorch"):
+        return choice
+    return "libplacebo" if libplacebo_available() else "pytorch"
+
+
+def write_shader(path, model, clamp, strength):
+    """The mpv shader chain for libplacebo: Clamp_Highlights around the model, with
+    the model's residual scaled by strength."""
+    text = (SHADERS / MODELS[model]).read_text(encoding="utf-8")
+    if strength != 1.0:
+        final = "return result + MAIN_tex(MAIN_pos);"
+        if text.count(final) != 1:
+            raise RuntimeError("cannot apply strength to this shader")
+        text = text.replace(final, f"return result * {strength:.4f} + MAIN_tex(MAIN_pos);")
+    if clamp:
+        text = (SHADERS / "Anime4K_Clamp_Highlights.glsl").read_text(encoding="utf-8") + "\n" + text
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def run_file_libplacebo(source, output, config, shader, state_path, index, count):
+    """One ffmpeg: decode, libplacebo with the Anime4K shaders, encode, copy the rest."""
+    info = probe(source)
+    video, width, height, fps, total = check_source(info, source)
+    out_size = output_size(width, height, config.get("height"))
+    encoder = pick_encoder(config.get("encoder") or "auto")
+    print(f"==> [{index}/{count}] Anime4K {config.get('model', 'VL')} (libplacebo): {source.name} | {width}x{height} -> "
+          f"{out_size[0]}x{out_size[1]} | {fps} fps | ~{total} frames | {encoder}", flush=True)
+    partial = output.with_name(output.stem + ".part.mkv")
+    vindex = info["streams"].index(video)
+    cq = str(int(config.get("cq") or 19))
+    # The shader path is relative (ffmpeg's filter syntax reads a drive colon as
+    # an option separator), so ffmpeg runs in the shader's folder.
+    command = ["ffmpeg", "-v", "error", "-nostdin", "-y", "-init_hw_device", "vulkan", "-i", str(source),
+               "-map", "0", "-map_chapters", "0", "-c", "copy", *INTERLEAVE,
+               f"-filter:{vindex}", f"libplacebo=w={out_size[0]}:h={out_size[1]}:custom_shader_path={shader.name}"
+                                    ":format=yuv420p10le"]
+    if encoder == "nvenc":
+        command += [f"-c:{vindex}", "hevc_nvenc", "-preset", str(config.get("preset") or "p6"), "-profile:v", "main10",
+                    "-rc", "vbr", "-cq", cq, "-b:v", "0"]
+    else:
+        command += [f"-c:{vindex}", "libx265", "-preset", "medium", "-crf", cq, "-x265-params", "log-level=error"]
+    for stream in info["streams"]:  # the source's own flags, not ffmpeg's guesses
+        flags = [name for name in DISPOSITIONS + ("attached_pic",) if (stream.get("disposition") or {}).get(name)]
+        command += [f"-disposition:{stream['index']}", "+".join(flags) or "0"]
+    command += ["-progress", "pipe:1", "-nostats", str(partial)]
+    started, last_percent, last_report, done = time.monotonic(), -1, 0.0, 0
+    update_state(state_path, phase="anime4k", current_file=str(source), file_index=index, file_count=count,
+                 progress=0, eta_seconds=None)
+    proc = subprocess.Popen(command, cwd=shader.parent, stdout=subprocess.PIPE, text=True, encoding="utf-8",
+                            errors="replace")
+    try:
+        for line in proc.stdout:
+            if not line.startswith("frame="):
+                continue
+            done = int(line.split("=", 1)[1].strip() or 0)
+            now = time.monotonic()
+            if now - last_report < 1.0:
+                continue
+            last_report = now
+            fps_now = done / max(1e-6, now - started)
+            percent = min(99, int(done * 100 / total)) if total else 0
+            eta = int((total - done) / fps_now) if total and fps_now else None
+            update_state(state_path, progress=percent, speed=f"{fps_now:.1f} fps", eta_seconds=eta,
+                         done=str(done), total=str(total or "?"))
+            if percent != last_percent:
+                print(f"ANIME4K | {percent}% | {fps_now:.1f} fps · frame {done}/{total or '?'}", flush=True)
+                last_percent = percent
+        if proc.wait() != 0:
+            raise RuntimeError(f"ffmpeg/libplacebo failed (exit {proc.returncode})")
+        count_packets = lambda path: subprocess.check_output(
+            ["ffprobe", "-v", "error", "-select_streams", f"{vindex}" if path == source else "v:0", "-count_packets",
+             "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", str(path)], text=True).strip()
+        produced, expected = count_packets(partial), count_packets(source)
+        if produced != expected:
+            raise RuntimeError(f"output has {produced} video frames, source has {expected}")
+        os.replace(partial, output)
+        took = time.monotonic() - started
+        print(f"==> done: {output.name} | {produced} frames in {took:.0f}s ({int(produced) / max(1, took):.1f} fps) | "
+              f"{output.stat().st_size / 1e6:.0f} MB", flush=True)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        if partial.exists():
+            partial.unlink()
+
+
 # ------------------------------------------------------------------ preview ---
 def preview(source, seconds, model_name, clamp, height=None):
     """One frame before/after as JPEG data URIs (JSON on stdout)."""
@@ -381,13 +496,24 @@ def main():
     update_state(state_path, phase="validating", status="running", files=[str(x) for x in files], outputs=[])
     try:
         strength = float(config.get("strength", 1.0))
-        model, device, dtype = load_model(config.get("model") or "VL", config.get("clamp_highlights", True), strength)
-        print(f"==> model {config.get('model') or 'VL'} · strength {strength * 100:.0f}% on {device}"
-              f"{' (' + __import__('torch').cuda.get_device_name(0) + ')' if device == 'cuda' else ''}", flush=True)
+        name, clamp = config.get("model") or "VL", config.get("clamp_highlights", True)
+        if name not in MODELS:
+            raise RuntimeError(f"unknown Anime4K model: {name}")
+        engine = pick_engine(config.get("engine") or "auto")
+        if engine == "libplacebo":
+            shader = write_shader(config_path.parent / f"{job_id}.glsl", name, clamp, strength)
+            print(f"==> model {name} · strength {strength * 100:.0f}% on libplacebo (Vulkan)", flush=True)
+        else:
+            model, device, dtype = load_model(name, clamp, strength)
+            print(f"==> model {name} · strength {strength * 100:.0f}% on {device}"
+                  f"{' (' + __import__('torch').cuda.get_device_name(0) + ')' if device == 'cuda' else ''}", flush=True)
         for index, source in enumerate(files, 1):
             validate(source)
             output = parent / (source.stem.rstrip(" .") + ".mkv")
-            run_file(source, output, config, model, device, dtype, state_path, index, len(files))
+            if engine == "libplacebo":
+                run_file_libplacebo(source, output, config, shader, state_path, index, len(files))
+            else:
+                run_file(source, output, config, model, device, dtype, state_path, index, len(files))
             outputs.append(str(output))
             update_state(state_path, outputs=outputs)
         update_state(state_path, phase="completed", status="completed", progress=100, outputs=outputs,

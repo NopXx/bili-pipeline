@@ -37,6 +37,7 @@ import urllib.request
 from urllib.parse import parse_qs, unquote, urlparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from job_queue import JobQueue
+import pgs_to_srt
 import bili_auth
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -44,6 +45,7 @@ PULL = os.path.join(HERE, "scripts", "pull.sh")
 BILI_PULL = os.path.join(HERE, "scripts", "bili_pull.py")
 PROCESS_MEDIA = os.path.join(HERE, "scripts", "process_media.py")
 ANIME4K_UPSCALE = os.path.join(HERE, "scripts", "anime4k_upscale.py")
+PGS_TO_SRT = os.path.join(HERE, "scripts", "pgs_to_srt.py")
 UPLOAD_MEDIA = os.path.join(HERE, "scripts", "upload_media.py")
 TORRENT_DOWNLOAD = os.path.join(HERE, "scripts", "torrent_download.py")
 REMOTE_FETCH = os.path.join(HERE, "scripts", "remote_fetch.py")
@@ -157,6 +159,12 @@ VIDEO_EXTENSIONS = (".mkv", ".mp4", ".mov", ".webm", ".m4v", ".avi", ".ts")
 UPLOAD_DIR = os.path.realpath(os.path.join(DOWNLOADS_DIR, "uploads"))
 # Browser uploads: video plus sidecar subtitles (checked by extension).
 UPLOAD_EXTENSIONS = VIDEO_EXTENSIONS + (".srt", ".ass", ".ssa", ".vtt")
+# Import from a folder on this machine: files are hardlinked into
+# downloads/imported/<folder>/, so they cost no extra disk space (same drive
+# only; another drive needs an explicit copy). BILI_IMPORT_ROOTS (os.pathsep-
+# separated) limits which folders can be browsed; unset allows any folder.
+IMPORT_DIR = os.path.realpath(os.path.join(DOWNLOADS_DIR, "imported"))
+IMPORT_ROOTS = [os.path.realpath(p) for p in os.environ.get("BILI_IMPORT_ROOTS", "").split(os.pathsep) if p.strip()]
 LOG_TAIL = 128 * 1024  # first view of a log
 LOG_CHUNK = 512 * 1024  # one incremental or "older lines" read
 LOG_FULL_LIMIT = 32 * 1024 * 1024  # log download
@@ -206,7 +214,7 @@ HLS_OPTION_KEYS = {
 
 # Anime4K restore (anime4k_upscale.py): shader model, encoder and what follows.
 ANIME4K_MODELS = ("M", "L", "VL", "UL", "Soft_M", "Soft_L", "Soft_VL")
-ANIME4K_OPTION_KEYS = {"model", "clamp_highlights", "strength", "cq", "preset", "encoder", "height", "upload", "keep_local"}
+ANIME4K_OPTION_KEYS = {"model", "clamp_highlights", "strength", "engine", "cq", "preset", "encoder", "height", "upload", "keep_local"}
 
 
 def anime4k_config(body):
@@ -233,6 +241,8 @@ def anime4k_config(body):
         raise ValueError("height must be 720, 1080, 1440 or 2160")
     if str(config.get("preset") or "p6") not in ("p1", "p2", "p3", "p4", "p5", "p6", "p7"):
         raise ValueError("preset must be p1..p7")
+    if str(config.get("engine") or "auto") not in ("auto", "libplacebo", "pytorch"):
+        raise ValueError("engine must be auto, libplacebo or pytorch")
     if str(config.get("encoder") or "auto") not in ("auto", "nvenc", "x265"):
         raise ValueError("encoder must be auto, nvenc or x265")
     config["upload"] = bool(config.get("upload"))
@@ -269,6 +279,46 @@ def enqueue_anime4k(body):
                    "created": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()), **config},
                   f, ensure_ascii=False, indent=2)
     queue.submit(job, "convert", [sys.executable, ANIME4K_UPSCALE, config_path, state_path])
+    return job
+
+
+_ocr_languages = []
+
+
+def ocr_languages():
+    """Tesseract models installed here, or None without Tesseract. Looked up once
+    (the notebook installs them before launch), so health checks stay cheap."""
+    if not _ocr_languages:
+        _ocr_languages.append(pgs_to_srt.installed_langs())
+    return _ocr_languages[0]
+
+
+def enqueue_pgs(body):
+    """Queue an OCR of the PGS subtitles of downloaded files into SRT, in the subtitle lane."""
+    files = [str(item) for item in (body.get("files") or []) if item]
+    if not files:
+        raise ValueError("no files selected")
+    for path in files:
+        resolved = os.path.realpath(path)
+        if not resolved.startswith(DOWNLOADS_DIR + os.sep) or not os.path.isfile(resolved):
+            raise ValueError(f"invalid downloaded file: {path}")
+    ocr_lang = str(body.get("ocr_lang") or "")
+    if ocr_lang and not re.fullmatch(r"[a-z_]{3,12}", ocr_lang):
+        raise ValueError("invalid OCR language")
+    config = {"files": [os.path.realpath(path) for path in files], "ocr_lang": ocr_lang,
+              "mux": bool(body.get("mux")), "drop_pgs": bool(body.get("drop_pgs"))}
+    job = secrets.token_hex(8)
+    state_path = os.path.join(JOBS_DIR, job + ".json")
+    config_path = os.path.join(JOBS_DIR, job + ".config.json")
+    with open(config_path, "w", encoding="utf-8") as f:
+        json.dump(config, f, ensure_ascii=False, indent=2)
+    with open(state_path, "w", encoding="utf-8") as f:
+        json.dump({"phase": "queued", "status": "queued", "files": config["files"]}, f, ensure_ascii=False, indent=2)
+    with open(os.path.join(JOBS_DIR, job + ".meta.json"), "w", encoding="utf-8") as f:
+        json.dump({"job": job, "kind": "pgs_srt", "name": os.path.basename(config["files"][0]),
+                   "created": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()), **config},
+                  f, ensure_ascii=False, indent=2)
+    queue.submit(job, "subtitle", [sys.executable, PGS_TO_SRT, config_path, state_path])
     return job
 
 
@@ -1120,10 +1170,13 @@ class H(BaseHTTPRequestHandler):
         "/api/process": "handle_process",
         "/api/anime4k": "handle_anime4k",
         "/api/anime4k/preview": "handle_anime4k_preview",
+        "/api/pgs": "handle_pgs",
         "/api/upload": "handle_upload",
         "/api/probe": "handle_probe",
         "/api/files/downloads": "handle_list_downloads",
         "/api/files/upload": "handle_file_upload",
+        "/api/import/list": "handle_import_list",
+        "/api/import": "handle_import",
         "/api/files/drive": "handle_list_drive",
         "/api/delete/downloads": "handle_delete_downloads",
         "/api/rename/downloads": "handle_rename_download",
@@ -1516,6 +1569,17 @@ class H(BaseHTTPRequestHandler):
             return self._send(400, json.dumps({"error": str(exc)}))
         self._send(200, json.dumps({"job": created[0], "jobs": created}))
 
+    def handle_pgs(self, body):
+        if TRANSFER_ONLY:
+            return self._send(403, json.dumps({"error": "PGS to SRT is disabled in transfer-only mode"}))
+        if ocr_languages() is None:
+            return self._send(422, json.dumps({"error": "เครื่องนี้ไม่มี Tesseract (apt-get install tesseract-ocr tesseract-ocr-tha)"}))
+        try:
+            job = enqueue_pgs(body)
+        except ValueError as exc:
+            return self._send(400, json.dumps({"error": str(exc)}))
+        self._send(200, json.dumps({"job": job}))
+
     def handle_anime4k_preview(self, body):
         """One frame before/after, rendered by the worker in --preview mode."""
         if TRANSFER_ONLY:
@@ -1563,7 +1627,7 @@ class H(BaseHTTPRequestHandler):
         for entry in json.loads(result.stdout or "[]"):
             path = f"{relative}/{entry['Name']}" if relative else entry["Name"]
             items.append({
-                "name": entry["Name"], "path": path, "dir": bool(entry.get("IsDir")),
+                "name": entry["Name"], "path": path, "id": entry.get("ID", ""), "dir": bool(entry.get("IsDir")),
                 "size": entry.get("Size", 0) if not entry.get("IsDir") else None,
                 "modified": entry.get("ModTime", ""),
                 "video": not entry.get("IsDir") and entry["Name"].lower().endswith(VIDEO_EXTENSIONS),
@@ -1865,6 +1929,7 @@ class H(BaseHTTPRequestHandler):
             "convert_gpus": queue.convert_gpus,
             "transfer_only": TRANSFER_ONLY,
             "anime4k": anime4k_available(),
+            "ocr": ocr_languages(),
         }))
 
     def handle_probe(self, body):
@@ -2044,6 +2109,12 @@ class H(BaseHTTPRequestHandler):
             except ValueError as exc:
                 return self._send(400, json.dumps({"error": str(exc)}))
             return self._send(200, json.dumps({"job": new_job}))
+        if meta.get("kind") == "pgs_srt":
+            try:
+                new_job = enqueue_pgs(meta)
+            except ValueError as exc:
+                return self._send(400, json.dumps({"error": str(exc)}))
+            return self._send(200, json.dumps({"job": new_job}))
         if meta.get("kind") == "remote_download":
             if not RCLONE_REMOTE:
                 return self._send(400, json.dumps({"error": "BILI_RCLONE_REMOTE is not configured"}))
@@ -2063,6 +2134,89 @@ class H(BaseHTTPRequestHandler):
         return self.handle_pull(meta)
 
     # ---- Files tab ----
+
+    # ---- Import from a local folder (hardlinks) ----
+
+    @staticmethod
+    def _import_allowed(path):
+        return not IMPORT_ROOTS or any(path == root or path.startswith(root.rstrip(os.sep) + os.sep) for root in IMPORT_ROOTS)
+
+    def handle_import_list(self, body):
+        """Folders and media files in a local folder, and whether each file can be
+        hardlinked (same drive as downloads) or would have to be copied."""
+        supplied = str(body.get("path") or "").strip().strip('"')
+        path = os.path.realpath(supplied or (IMPORT_ROOTS[0] if IMPORT_ROOTS else os.path.dirname(DOWNLOADS_DIR)))
+        if not os.path.isdir(path):
+            return self._send(400, json.dumps({"error": f"ไม่พบโฟลเดอร์: {supplied or path}"}))
+        if not self._import_allowed(path):
+            return self._send(403, json.dumps({"error": "โฟลเดอร์นี้อยู่นอก BILI_IMPORT_ROOTS"}))
+        try:
+            downloads_device = os.stat(DOWNLOADS_DIR).st_dev
+            dirs, files = [], []
+            with os.scandir(path) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_dir():
+                            dirs.append({"name": entry.name, "path": entry.path})
+                        elif entry.is_file() and os.path.splitext(entry.name)[1].lower() in UPLOAD_EXTENSIONS:
+                            info = os.stat(entry.path)  # DirEntry.stat() leaves st_dev at 0 on Windows
+                            files.append({"name": entry.name, "path": entry.path, "size": info.st_size,
+                                          "modified": info.st_mtime, "linkable": info.st_dev == downloads_device})
+                    except OSError:
+                        continue
+        except OSError as exc:
+            return self._send(400, json.dumps({"error": f"อ่านโฟลเดอร์ไม่ได้: {exc}"}))
+        natural = lambda item: [int(part) if part.isdigit() else part.lower() for part in re.split(r"(\d+)", item["name"])]
+        parent = os.path.dirname(path)
+        self._send(200, json.dumps({
+            "path": path, "parent": parent if parent != path and self._import_allowed(parent) else "",
+            "inside_downloads": path == DOWNLOADS_DIR or path.startswith(DOWNLOADS_DIR + os.sep),
+            "dirs": sorted(dirs, key=natural), "files": sorted(files, key=natural),
+        }))
+
+    def handle_import(self, body):
+        """Hardlink (or, only when asked, copy) chosen files into downloads/imported/<folder>/."""
+        paths = [str(item) for item in (body.get("paths") or []) if item]
+        if not paths or len(paths) > 2000:
+            return self._send(400, json.dumps({"error": "เลือกไฟล์ 1–2000 ไฟล์"}))
+        allow_copy = bool(body.get("copy"))
+        result = {"linked": 0, "copied": 0, "skipped": 0, "errors": []}
+        for supplied in paths:
+            source = os.path.realpath(supplied)
+            name = os.path.basename(source)
+            if not os.path.isfile(source) or os.path.splitext(name)[1].lower() not in UPLOAD_EXTENSIONS:
+                result["errors"].append(f"{name}: ไม่ใช่ไฟล์วิดีโอ/ซับ")
+                continue
+            if source.startswith(DOWNLOADS_DIR + os.sep):
+                result["errors"].append(f"{name}: อยู่ในโฟลเดอร์ดาวน์โหลดอยู่แล้ว")
+                continue
+            if not self._import_allowed(source):
+                result["errors"].append(f"{name}: อยู่นอก BILI_IMPORT_ROOTS")
+                continue
+            folder = safe_upload_name(os.path.basename(os.path.dirname(source))) or "files"
+            dest = os.path.join(IMPORT_DIR, folder, name)
+            try:
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                if os.path.exists(dest):
+                    if os.path.samefile(source, dest):
+                        result["skipped"] += 1
+                    else:
+                        result["errors"].append(f"{name}: มีไฟล์ชื่อนี้ใน imported/{folder} แล้ว")
+                    continue
+                try:
+                    os.link(source, dest)
+                    result["linked"] += 1
+                except OSError as exc:
+                    if not allow_copy:
+                        result["errors"].append(f"{name}: hardlink ไม่ได้ (อยู่คนละไดรฟ์/ระบบไฟล์?) — {exc.strerror or exc}")
+                        continue
+                    partial = dest + ".partial"
+                    shutil.copy2(source, partial)
+                    os.replace(partial, dest)
+                    result["copied"] += 1
+            except OSError as exc:
+                result["errors"].append(f"{name}: {exc}")
+        self._send(200, json.dumps(result, ensure_ascii=False))
 
     def handle_list_downloads(self, body):
         out = []

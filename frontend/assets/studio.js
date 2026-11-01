@@ -274,7 +274,7 @@ const A4K_MODELS = [
   ['M', 'M', 'เร็ว คมน้อย'], ['L', 'L', 'เร็ว'], ['VL', 'VL', 'แนะนำ'], ['UL', 'UL', 'คมสุด ช้าสุด'],
   ['Soft_M', 'Soft M', 'นุ่ม เร็ว'], ['Soft_L', 'Soft L', 'นุ่ม'], ['Soft_VL', 'Soft VL', 'นุ่ม คุณภาพสูง'],
 ]
-const A4K_DEFAULTS = { model: 'VL', clamp: true, strength: 100, height: 0, cq: 19, preset: 'p6', encoder: 'auto', upload: false, keepLocal: false }
+const A4K_DEFAULTS = { model: 'VL', clamp: true, strength: 100, engine: 'auto', height: 0, cq: 19, preset: 'p6', encoder: 'auto', upload: false, keepLocal: false }
 const A4K_STRENGTHS = [[50, 'อ่อน'], [100, 'มาตรฐาน'], [130, 'คม'], [160, 'คมมาก']]
 
 // The preview shows source + strength * (anime4k - source), the same blend the
@@ -349,6 +349,11 @@ createApp({
     a4kPreview: { path: '', seconds: 120, busy: false, before: '', after: '', info: '', key: '' },
     remoteProbeTimer: null, remoteSort: Shared.load('studio-remote-sort', 'name'),
     files: [], selectedFiles: [], fileSearch: '', fileSort: 'modified', filesLoadedAt: 0, uploads: [],
+    // Import from a folder on the server: hardlinks into downloads/imported/ (no extra space).
+    importer: { open: false, path: Shared.load('studio-import-path', ''), parent: '', dirs: [], files: [], selected: [],
+      insideDownloads: false, busy: false, error: '', copy: false },
+    // OCR of PGS (image) subtitles into SRT; lang '' = from each track's language tag.
+    pgs: { lang: '', mux: true, dropPgs: true, ...Shared.load('studio-pgs', {}), open: false },
     convertFiles: [], probe: [], probeBusy: false, inspected: [],
     // The subtitle pick belongs to the files being converted, so a saved one is not restored.
     config: withHdrRung({ ...structuredClone(HLS_DEFAULTS), ...Shared.load('studio-hls', {}), subs: null }),
@@ -364,7 +369,7 @@ createApp({
       const gpus = this.health?.convert_gpus || []
       return [
         { id: 'download', name: 'ดาวน์โหลด', hint: 'Bilibili · BitTorrent · Drive' },
-        { id: 'convert', name: 'แปลง HLS · Anime4K', hint: gpus.length ? `GPU ${gpus.join(', ')} · พร้อมกัน ${gpus.length} งาน` : 'ทีละงาน' },
+        { id: 'convert', name: 'แปลง HLS · Anime4K · PGS', hint: (gpus.length ? `GPU ${gpus.join(', ')} · พร้อมกัน ${gpus.length} งาน` : 'ทีละงาน') + ' · PGS → SRT ใช้ CPU แยกคิว' },
         { id: 'upload', name: 'อัปโหลด', hint: 'Google Drive' },
       ].map(lane => ({
         ...lane,
@@ -413,7 +418,9 @@ createApp({
         video: (a, b) => (b.video - a.video) || byName(a, b),
       }
       const sorter = sorters[this.remoteSort] || byName
-      const items = [...this.remote.items]
+      // Drive allows two files with one name in a folder; a repeated v-for key
+      // makes Vue leave the previous folder's rows on screen, so key by Drive ID.
+      const items = this.remote.items.map((f, i) => ({ ...f, key: `${f.id || f.path}#${i}` }))
       return [...items.filter(f => f.dir).sort(sorter), ...items.filter(f => !f.dir).sort(sorter)]
     },
     remoteVideos() { return this.remote.items.filter(f => !f.dir && f.video) },
@@ -452,6 +459,7 @@ createApp({
     torrentUpload: { deep: true, handler(value) { Shared.save('studio-torrent-upload', value) } },
     config: { deep: true, handler(value) { Shared.save('studio-hls', value) } },
     a4k: { deep: true, handler(value) { Shared.save('studio-anime4k', value) } },
+    pgs: { deep: true, handler({ lang, mux, dropPgs }) { Shared.save('studio-pgs', { lang, mux, dropPgs }) } },
   },
   methods: {
     size: Shared.size, clock: Shared.clock, bitrate: Shared.bitrate,
@@ -604,8 +612,10 @@ createApp({
     },
     async loadRemote(path = '') {
       this.remote.busy = true; this.remote.error = ''
+      const request = this.remoteRequest = (this.remoteRequest || 0) + 1
       try {
         const r = await this.api('/api/remote/list', { path })
+        if (request !== this.remoteRequest) return  // a newer folder was opened meanwhile
         this.remote.root = r.remote; this.remote.path = r.path; this.remote.items = r.items
         for (const f of r.items) if (!f.dir) this.remote.sizes[f.path] = f.size
         this.remote.loaded = true
@@ -669,6 +679,34 @@ createApp({
       try { this.inspected = await this.api('/api/probe', { paths: this.selectedFiles }) } catch (error) { this.fail(error) } finally { this.probeBusy = false }
     },
     chooseLocalFiles() { this.$refs.localInput.click() },
+    toggleImporter() {
+      this.importer.open = !this.importer.open
+      if (this.importer.open && !this.importer.dirs.length && !this.importer.files.length) this.loadImport(this.importer.path)
+    },
+    async loadImport(path) {
+      const im = this.importer
+      im.busy = true; im.error = ''
+      try {
+        const r = await this.api('/api/import/list', { path })
+        Object.assign(im, { path: r.path, parent: r.parent, dirs: r.dirs, files: r.files, insideDownloads: r.inside_downloads, selected: [] })
+        Shared.save('studio-import-path', r.path)
+      } catch (error) { im.error = error.message } finally { im.busy = false }
+    },
+    importSelectAll(on) { this.importer.selected = on ? this.importer.files.map(f => f.path) : [] },
+    async runImport() {
+      const im = this.importer
+      if (!im.selected.length || im.busy) return
+      const needCopy = im.files.filter(f => im.selected.includes(f.path) && !f.linkable)
+      if (needCopy.length && im.copy && !confirm(`${needCopy.length} ไฟล์อยู่คนละไดรฟ์ จะถูกคัดลอก (ใช้พื้นที่ ${this.size(needCopy.reduce((n, f) => n + f.size, 0))}) ต่อหรือไม่?`)) return
+      im.busy = true
+      try {
+        const r = await this.api('/api/import', { paths: im.selected, copy: im.copy })
+        const parts = [r.linked && `ลิงก์ ${r.linked} ไฟล์ (ไม่กินพื้นที่)`, r.copied && `คัดลอก ${r.copied} ไฟล์`, r.skipped && `มีอยู่แล้ว ${r.skipped} ไฟล์`].filter(Boolean)
+        this.notify((parts.join(' · ') || 'ไม่มีไฟล์ถูกนำเข้า') + (r.errors.length ? ` · ไม่สำเร็จ ${r.errors.length}: ${r.errors[0]}` : ''), r.errors.length ? 'error' : 'ok')
+        im.selected = []
+        await this.loadFiles()
+      } catch (error) { this.fail(error) } finally { im.busy = false }
+    },
     async uploadLocalFiles(event) {
       const files = [...(event.target.files || [])]
       event.target.value = ''
@@ -705,6 +743,15 @@ createApp({
     async uploadSource() {
       if (!confirm(`อัปโหลดไฟล์ต้นฉบับ ${this.selectedFiles.length} ไฟล์ขึ้น Drive โดยไม่แปลง HLS?`)) return
       try { const r = await this.api('/api/upload', { files: this.selectedFiles }); this.selectedFiles = []; this.queued(r.job, 'เพิ่มงานอัปโหลดแล้ว') } catch (error) { this.fail(error) }
+    },
+    async startPgs() {
+      const files = this.selectedVideos
+      if (!files.length) return
+      try {
+        const r = await this.api('/api/pgs', { files, ocr_lang: this.pgs.lang, mux: this.pgs.mux, drop_pgs: this.pgs.mux && this.pgs.dropPgs })
+        this.pgs.open = false
+        this.queued(r.job, `เพิ่มงาน PGS → SRT ${files.length} ไฟล์`)
+      } catch (error) { this.fail(error) }
     },
     async renameFile() {
       const [path] = this.selectedFiles
@@ -783,7 +830,7 @@ createApp({
     },
     a4kBody() {
       const a = this.a4k
-      return { model: a.model, clamp_highlights: a.clamp, strength: (+a.strength || 0) / 100, height: +a.height || 0, cq: +a.cq || 19, preset: a.preset,
+      return { model: a.model, clamp_highlights: a.clamp, strength: (+a.strength || 0) / 100, engine: a.engine || 'auto', height: +a.height || 0, cq: +a.cq || 19, preset: a.preset,
         encoder: a.encoder, upload: a.upload, keep_local: a.keepLocal }
     },
     async previewAnime4K() {
