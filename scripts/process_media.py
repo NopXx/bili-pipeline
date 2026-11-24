@@ -224,12 +224,20 @@ def run_with_progress(command, env, total, label, state_path):
 
 
 def ladder_bitrates(value, keep=None):
-    """'1080=8M,720:4M' -> '1080:8M,720:4M' (hls-prep's HEIGHT:RATE), optionally filtered."""
+    """'1080=8M,720:4M' -> '1080:8M,720:4M' (hls-prep's HEIGHT:RATE), optionally filtered.
+
+    A bitrate only ever contains digits, a decimal point and a k/M suffix, so
+    drop anything else from the rate. A stray IME character (e.g. a Thai vowel
+    sign pasted in front of "6M", giving "ุ6M") would otherwise travel all
+    the way to ffmpeg's -b:v and fail the whole encode with an unparseable value.
+    """
     pairs = []
     for pair in str(value or "").split(","):
         height, _, rate = pair.replace("=", ":").partition(":")
-        if height.strip() and rate.strip() and (keep is None or height.strip() in keep):
-            pairs.append(f"{height.strip()}:{rate.strip()}")
+        height = height.strip()
+        rate = re.sub(r"[^0-9kKmM.]", "", rate)
+        if height and rate and (keep is None or height in keep):
+            pairs.append(f"{height}:{rate}")
     return ",".join(pairs)
 
 

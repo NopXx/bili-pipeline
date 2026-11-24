@@ -970,8 +970,12 @@ if [ -n "${PREP_LADDER:-}" ]; then
         fi
         echo "  rung ${h}p: copying the source stream"
       else
-        add_encoded_video "$nvid" "$hh" "$(rung_bitrate "$h")"
-        echo "  rung ${h}p: encoding to H.264 with $venc ($(rung_bitrate "$h"))"
+        # Capture once so an invalid bitrate (rung_bitrate returns non-zero)
+        # aborts here under set -e, instead of the empty value slipping into
+        # ffmpeg's -b:v as an unparseable option two steps later.
+        br=$(rung_bitrate "$h")
+        add_encoded_video "$nvid" "$hh" "$br"
+        echo "  rung ${h}p: encoding to H.264 with $venc ($br)"
       fi
       nvid=$((nvid + 1))
     done
