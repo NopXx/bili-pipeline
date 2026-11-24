@@ -268,6 +268,16 @@ const HlsConfig = {
 // --- page ------------------------------------------------------------------------
 const BILI_DEFAULTS = { quality: 'auto', codec: 'AVC/H.264', audio_quality: 'auto', container: 'mp4', subtitle: false, redownload: false }
 const VIDEO = /\.(mp4|mkv|mov|webm|m4v|avi|ts)$/i
+const SUBTITLE = /\.(srt|ass|ssa|vtt)$/i
+// Subtitle mux: languages offered, and file-name tags -> ISO 639-2 (mirrors mux_subs.LANG_TAGS).
+const SUB_LANGS = [['tha', 'ไทย'], ['eng', 'English'], ['jpn', '日本語'], ['chi', '中文'], ['kor', '한국어'], ['vie', 'Tiếng Việt'], ['und', 'ไม่ระบุ']]
+const SUB_LANG_TAGS = { th: 'tha', tha: 'tha', thai: 'tha', en: 'eng', eng: 'eng', english: 'eng', ja: 'jpn', jp: 'jpn', jpn: 'jpn',
+  zh: 'chi', chi: 'chi', zho: 'chi', chs: 'chi', cht: 'chi', ko: 'kor', kor: 'kor', vi: 'vie', vie: 'vie' }
+function guessSubLang(path) {
+  const tokens = Shared.basename(path).replace(/\.[^.]+$/, '').toLowerCase().split(/[\s.\-_[\]()]+/)
+  for (const t of tokens.reverse()) if (SUB_LANG_TAGS[t]) return SUB_LANG_TAGS[t]
+  return 'und'
+}
 // Anime4K restore (anime4k_upscale.py on the server's GPU). Models are the
 // Anime4K v4 Restore CNNs; VL is what mpv's "Mode A (HQ)" preset uses.
 const A4K_MODELS = [
@@ -354,6 +364,9 @@ createApp({
       insideDownloads: false, busy: false, error: '', copy: false },
     // OCR of PGS (image) subtitles into SRT; lang '' = from each track's language tag.
     pgs: { lang: '', mux: true, dropPgs: true, ...Shared.load('studio-pgs', {}), open: false },
+    // Add .srt/.ass/.vtt files to videos; rows follow the selected subtitle files.
+    SUB_LANGS,
+    muxSubs: { default: true, remove: 'none', ...Shared.load('studio-mux-subs', {}), open: false, rows: [], checking: false },
     convertFiles: [], probe: [], probeBusy: false, inspected: [],
     // The subtitle pick belongs to the files being converted, so a saved one is not restored.
     config: withHdrRung({ ...structuredClone(HLS_DEFAULTS), ...Shared.load('studio-hls', {}), subs: null }),
@@ -369,7 +382,7 @@ createApp({
       const gpus = this.health?.convert_gpus || []
       return [
         { id: 'download', name: 'ดาวน์โหลด', hint: 'Bilibili · BitTorrent · Drive' },
-        { id: 'convert', name: 'แปลง HLS · Anime4K · PGS', hint: (gpus.length ? `GPU ${gpus.join(', ')} · พร้อมกัน ${gpus.length} งาน` : 'ทีละงาน') + ' · PGS → SRT ใช้ CPU แยกคิว' },
+        { id: 'convert', name: 'แปลง HLS · Anime4K · PGS', hint: (gpus.length ? `GPU ${gpus.join(', ')} · พร้อมกัน ${gpus.length} งาน` : 'ทีละงาน') + ' · PGS → SRT และใส่ซับ ใช้ CPU แยกคิว' },
         { id: 'upload', name: 'อัปโหลด', hint: 'Google Drive' },
       ].map(lane => ({
         ...lane,
@@ -441,6 +454,7 @@ createApp({
     allFilesSelected() { return this.visibleFiles.length > 0 && this.visibleFiles.every(f => this.selectedFiles.includes(f.path)) },
     selectedFilesSize() { const chosen = new Set(this.selectedFiles); return this.files.reduce((n, f) => n + (chosen.has(f.path) ? f.size : 0), 0) },
     selectedVideos() { return this.selectedFiles.filter(p => VIDEO.test(p)) },
+    selectedSubs() { return this.selectedFiles.filter(p => SUBTITLE.test(p)) },
     // What the shown preview was rendered with; strength is blended live, the rest needs a new render.
     a4kPreviewKey() { const a = this.a4k, p = this.a4kPreview; return [p.path, p.seconds, a.model, a.clamp, a.height].join('|') },
     a4kPreviewStale() { return !!this.a4kPreview.after && this.a4kPreview.key !== this.a4kPreviewKey },
@@ -460,6 +474,17 @@ createApp({
     config: { deep: true, handler(value) { Shared.save('studio-hls', value) } },
     a4k: { deep: true, handler(value) { Shared.save('studio-anime4k', value) } },
     pgs: { deep: true, handler({ lang, mux, dropPgs }) { Shared.save('studio-pgs', { lang, mux, dropPgs }) } },
+    muxSubs: { deep: true, handler({ default: first, remove }) { Shared.save('studio-mux-subs', { default: first, remove }) } },
+    selectedSubs: {
+      immediate: true,
+      handler(paths) {
+        const old = Object.fromEntries(this.muxSubs.rows.map(r => [r.path, r]))
+        this.muxSubs.rows = paths.map(path => old[path] || { path, language: guessSubLang(path), title: '', offset: 0, scale: 1, edited: false, check: null })
+        if (this.muxSubs.open) this.checkMuxSubs()
+      },
+    },
+    'muxSubs.open'(open) { if (open) this.checkMuxSubs() },
+    selectedVideos() { if (this.muxSubs.open) { for (const r of this.muxSubs.rows) r.check = null; this.checkMuxSubs() } },
   },
   methods: {
     size: Shared.size, clock: Shared.clock, bitrate: Shared.bitrate,
@@ -751,6 +776,54 @@ createApp({
         const r = await this.api('/api/pgs', { files, ocr_lang: this.pgs.lang, mux: this.pgs.mux, drop_pgs: this.pgs.mux && this.pgs.dropPgs })
         this.pgs.open = false
         this.queued(r.job, `เพิ่มงาน PGS → SRT ${files.length} ไฟล์`)
+      } catch (error) { this.fail(error) }
+    },
+    // Sync check: compares each subtitle's cue times with the video's own subtitle tracks and,
+    // unless the user typed an offset, fills in the shift (and speed) it finds.
+    async checkMuxSubs() {
+      const m = this.muxSubs
+      const rows = m.rows.filter(r => !r.check)
+      if (!rows.length || !this.selectedVideos.length || m.checking) return
+      m.checking = true
+      for (const r of rows) r.check = { status: 'checking' }
+      try {
+        const { results } = await this.api('/api/mux-subs/check', { videos: this.selectedVideos, subs: rows.map(r => r.path) })
+        for (const res of results) {
+          const row = m.rows.find(r => r.path === res.path)
+          if (!row) continue
+          row.check = res
+          if (!row.edited && res.status === 'shift') { row.offset = res.offset; row.scale = res.scale }
+          if (!row.edited && res.status === 'synced') { row.offset = 0; row.scale = 1 }
+        }
+      } catch (error) {
+        for (const r of rows) r.check = { status: 'unknown', reason: 'error', error: error.message }
+      } finally {
+        m.checking = false
+        if (m.rows.some(r => !r.check)) this.checkMuxSubs()
+      }
+    },
+    syncLabel(row) {
+      const c = row.check
+      if (!c) return ''
+      if (c.status === 'checking') return 'กำลังตรวจเวลา…'
+      const ref = c.reference ? `เทียบกับแทร็ก #${c.reference.index} ${c.reference.language}${c.reference.codec === 'hdmv_pgs_subtitle' ? ' PGS' : c.reference.codec === 'dvd_subtitle' ? ' VobSub' : ''} · ตรงกัน ${Math.round(c.score * 100)}%` : ''
+      if (c.status === 'synced') return `✓ เวลาตรงแล้ว · ${ref}`
+      if (c.status === 'shift') {
+        const speed = c.scale !== 1 ? ` · ปรับความเร็ว ×${c.scale.toFixed(4)} (ซับทำมาคนละ fps)` : ''
+        return `⚠ ต้องเลื่อน ${c.offset > 0 ? '+' : ''}${c.offset.toFixed(3)} วิ${speed}${row.edited ? '' : ' · ใส่ค่าให้แล้ว'} · ${ref}`
+      }
+      return { no_reference: 'ตรวจไม่ได้: วิดีโอไม่มีซับในตัวให้เทียบ', too_few_cues: 'ตรวจไม่ได้: ซับมีบรรทัดน้อยเกินไป',
+        no_match: `ตรวจไม่ได้: ไม่ตรงกับซับในวิดีโอ (${ref}) อาจเป็นคนละเวอร์ชันหนัง`, error: `ตรวจไม่ได้: ${c.error || 'ผิดพลาด'}` }[c.reason] || 'ตรวจไม่ได้'
+    },
+    resetMuxSync(row) { row.offset = 0; row.scale = 1; row.edited = true },
+    async startMuxSubs() {
+      const m = this.muxSubs
+      if (!this.selectedVideos.length || !m.rows.length) return
+      try {
+        const subs = m.rows.map(r => ({ path: r.path, language: r.language, title: r.title, offset: +r.offset || 0, scale: +r.scale || 1 }))
+        const r = await this.api('/api/mux-subs', { videos: this.selectedVideos, subs, default: m.default, remove: m.remove })
+        m.open = false
+        this.queued(r.job, `เพิ่มงานใส่ซับ ${m.rows.length} ไฟล์ → ${this.selectedVideos.length} วิดีโอ`)
       } catch (error) { this.fail(error) }
     },
     async renameFile() {

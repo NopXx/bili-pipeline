@@ -12,7 +12,7 @@ as dark text on white, and hands all captions of a track to one Tesseract run
 from the track's language tag unless config "ocr_lang" overrides it.
 
 Outputs go to BILI_DOWNLOADS_DIR/srt/<job>/: <stem>.<lang>[.<track>].srt for
-every PGS track and, with config "mux", <stem>.mkv: the source with the SRT
+every PGS track (except SKIP_LANGS: Thai stays as PGS) and, with config "mux", <stem>.mkv: the source with the SRT
 tracks added (and, with "drop_pgs", its PGS tracks removed), every other
 stream copied as-is.
 """
@@ -39,6 +39,9 @@ TESSERACT_LANGS = {
     "dan": "dan", "fin": "fin", "nor": "nor", "swe": "swe", "pol": "pol", "tur": "tur", "ara": "ara",
     "heb": "heb", "hin": "hin", "ces": "ces", "cze": "ces", "hun": "hun", "gre": "ell", "ell": "ell",
 }
+# PGS tracks in these languages are never OCR'd (and so never dropped by
+# "drop_pgs"): Tesseract's Thai misreads too much to replace the original.
+SKIP_LANGS = {"tha"}
 INTERLEAVE = ["-max_interleave_delta", "0"]
 # Blu-ray captions are ~50-75 px per line, already above Tesseract's best size:
 # upscaling them loses Thai tone marks. Only small (SD/720p) captions get 2x.
@@ -366,8 +369,11 @@ def main():
         if available is None:
             raise RuntimeError("Tesseract is not installed (apt-get install tesseract-ocr tesseract-ocr-tha ...)")
         for file_number, source in enumerate(files, 1):
-            tracks = pgs_tracks(source)
-            print(f"==> [{file_number}/{len(files)}] {source.name}: {len(tracks)} PGS track(s)", flush=True)
+            found = pgs_tracks(source)
+            tracks = [t for t in found if t["language"] not in SKIP_LANGS]
+            skipped = len(found) - len(tracks)
+            print(f"==> [{file_number}/{len(files)}] {source.name}: {len(found)} PGS track(s)"
+                  + (f", {skipped} skipped ({', '.join(sorted(SKIP_LANGS))})" if skipped else ""), flush=True)
             if not tracks:
                 continue
             stem = source.stem.rstrip(" .")

@@ -116,6 +116,32 @@ class TextTests(unittest.TestCase):
                              "1\r\n00:00:01,000 --> 00:00:02,250\r\nHello\r\n\r\n")
 
 
+class JobTests(unittest.TestCase):
+    def test_thai_tracks_are_skipped_and_kept_in_the_mux(self):
+        tracks = [{"index": 3, "language": "tha", "title": "Thai PGS"},
+                  {"index": 4, "language": "eng", "title": "English"}]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "Movie.mkv"
+            source.write_bytes(b"x")
+            config = root / "job1.config.json"
+            config.write_text(json.dumps({"files": [str(source)], "mux": True, "drop_pgs": True}), encoding="utf-8")
+            ocr, muxed = [], []
+            with patch.object(pgs_to_srt, "DOWNLOADS", root), \
+                    patch.object(pgs_to_srt, "pgs_tracks", return_value=tracks), \
+                    patch.object(pgs_to_srt, "installed_langs", return_value=["eng", "tha"]), \
+                    patch.object(pgs_to_srt, "update_state"), \
+                    patch.object(pgs_to_srt.subprocess, "run"), \
+                    patch.object(pgs_to_srt, "sup_to_srt", side_effect=lambda sup, lang, out, progress=None: ocr.append(lang) or 1), \
+                    patch.object(pgs_to_srt, "mux", side_effect=lambda *args: muxed.append(args)), \
+                    patch.object(sys, "argv", ["pgs_to_srt.py", str(config), str(root / "job1.json")]):
+                pgs_to_srt.main()
+            self.assertEqual(ocr, ["eng"])
+            [(_, srts, _, drop, dropped)] = muxed
+            self.assertEqual([track["index"] for _, track in srts], [4])
+            self.assertEqual((drop, dropped), (True, [4]))  # the Thai PGS track stays in the file
+
+
 class WebTests(unittest.TestCase):
     def test_job_runs_in_subtitle_lane_and_rejects_bad_input(self):
         with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as directory, patch.dict(

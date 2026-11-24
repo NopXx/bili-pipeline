@@ -305,6 +305,8 @@
             <button class="small" @click="openConverter(selectedFiles)" :disabled="!selectedVideos.length">แปลง HLS</button>
             <button class="ghost small" @click="openAnime4K(selectedFiles)" :disabled="!selectedVideos.length">Anime4K</button>
             <button class="ghost small" :class="{on: pgs.open}" @click="pgs.open = !pgs.open" :disabled="!selectedVideos.length">PGS → SRT</button>
+            <button class="ghost small" :class="{on: muxSubs.open}" @click="muxSubs.open = !muxSubs.open" :disabled="!selectedVideos.length || !selectedSubs.length"
+              :title="selectedVideos.length && selectedSubs.length ? '' : 'เลือกวิดีโอและไฟล์ซับ (.srt/.ass/.vtt) พร้อมกัน'">ใส่ซับ</button>
             <button class="ghost small" @click="inspectSelected" :disabled="probeBusy"><span class="spinner dim" v-if="probeBusy"></span>ตรวจไฟล์</button>
             <button class="ghost small" @click="uploadSource">อัปโหลดต้นฉบับ</button>
             <button class="ghost small" @click="renameFile" v-if="selectedFiles.length === 1">เปลี่ยนชื่อ</button>
@@ -322,9 +324,39 @@
             </div>
             <label class="check"><input type="checkbox" v-model="pgs.mux"> ใส่ SRT กลับเข้าไฟล์ MKV</label>
             <label class="check" :class="{off: !pgs.mux}"><input type="checkbox" v-model="pgs.dropPgs" :disabled="!pgs.mux"> เอาแทร็ก PGS เดิมออก</label>
-            <p class="hint">อ่านซับภาพ (PGS/Blu-ray) ทุกแทร็กด้วย OCR เป็น SRT · ผลลัพธ์อยู่ในโฟลเดอร์ srt/ ของแท็บไฟล์ (.srt ทุกแทร็ก{{pgs.mux ? ' + .mkv ที่มีซับ SRT' : ''}}) · ซับ SRT ใช้กับเว็บ/HLS ได้ ซับ PGS ใช้ไม่ได้ · ภาษาไทยอาจพลาดวรรณยุกต์บางตัว ควรตรวจก่อนใช้</p>
+            <p class="hint">อ่านซับภาพ (PGS/Blu-ray) ด้วย OCR เป็น SRT ทุกแทร็ก <b>ยกเว้นภาษาไทย</b> (แทร็ก PGS ไทยเก็บไว้ตามเดิม ถ้ามีซับไทยแบบข้อความให้ใช้ "ใส่ซับ") · ผลลัพธ์อยู่ในโฟลเดอร์ srt/ ของแท็บไฟล์ (.srt{{pgs.mux ? ' + .mkv ที่มีซับ SRT' : ''}}) · ซับ SRT ใช้กับเว็บ/HLS ได้ ซับ PGS ใช้ไม่ได้</p>
             <p class="hint" v-if="health?.ocr">โมเดลที่มี: {{health.ocr.filter(l => l !== 'osd').join(', ') || 'ไม่มี'}}</p>
             <button class="small" @click="startPgs" :disabled="health?.ocr === null">เริ่มแปลง {{selectedVideos.length}} ไฟล์</button>
+          </div>
+          <div class="pgs-panel" v-if="muxSubs.open && selectedVideos.length && selectedSubs.length">
+            <div class="field-row" v-for="row in muxSubs.rows" :key="row.path">
+              <label>{{basename(row.path)}}
+                <select v-model="row.language">
+                  <option v-for="[code, name] in SUB_LANGS" :key="code" :value="code">{{name}} ({{code}})</option>
+                </select>
+              </label>
+              <label>ชื่อแทร็ก <input v-model.trim="row.title" placeholder="ไม่ใส่ก็ได้" maxlength="100"></label>
+              <label>เลื่อนเวลา (วินาที)
+                <input type="number" step="0.001" v-model.number="row.offset" @input="row.edited = true" title="บวก = ซับขึ้นช้าลง · ลบ = ขึ้นเร็วขึ้น">
+              </label>
+            </div>
+            <p class="hint" v-for="row in muxSubs.rows.filter(r => r.check)" :key="'sync-' + row.path"
+              :class="{'note-bad': row.check.status === 'unknown'}">
+              <b>{{basename(row.path)}}</b>: <span class="spinner dim" v-if="row.check.status === 'checking'"></span>{{syncLabel(row)}}
+              <button class="ghost small" v-if="row.offset || row.scale !== 1" @click="resetMuxSync(row)">ไม่เลื่อน</button>
+            </p>
+            <div class="field-row">
+              <label>ซับเดิมในไฟล์
+                <select v-model="muxSubs.remove">
+                  <option value="none">เก็บไว้ทั้งหมด</option>
+                  <option value="image">เอาซับภาพ (PGS/VobSub) ออก</option>
+                  <option value="all">เอาออกทั้งหมด</option>
+                </select>
+              </label>
+            </div>
+            <label class="check"><input type="checkbox" v-model="muxSubs.default"> ตั้งซับแรกที่ใส่เป็นค่าเริ่มต้น</label>
+            <p class="hint">ซับทุกไฟล์ถูกแปลงเป็น SRT (.ass เสียสไตล์/ตำแหน่ง แต่เว็บและ HLS ใช้ได้) พร้อมเลื่อนเวลาตามค่าข้างบน · ตรวจเวลาอัตโนมัติโดยเทียบกับซับที่มีในวิดีโอ (30 นาทีแรก) · คัดลอกทุกสตรีมของวิดีโอแบบไม่แปลงใหม่ · ผลลัพธ์ .mkv อยู่ในโฟลเดอร์ mux/ ของแท็บไฟล์ (ไฟล์เดิมไม่ถูกแก้) · ซับที่ไม่ใช่ UTF-8 (เช่น TIS-620) แปลงให้อัตโนมัติ<span v-if="selectedVideos.length > 1"> · หลายวิดีโอ: ซับจะเข้าวิดีโอที่ชื่อไฟล์ขึ้นต้นตรงกัน หรือ SxxEyy เดียวกัน</span></p>
+            <button class="small" @click="startMuxSubs">ใส่ซับ {{muxSubs.rows.length}} ไฟล์ → {{selectedVideos.length}} วิดีโอ</button>
           </div>
           <div class="files">
             <label class="row" v-for="file in visibleFiles" :key="file.path">

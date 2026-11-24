@@ -38,6 +38,7 @@ from urllib.parse import parse_qs, unquote, urlparse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from job_queue import JobQueue
 import pgs_to_srt
+import mux_subs
 import bili_auth
 
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -46,6 +47,7 @@ BILI_PULL = os.path.join(HERE, "scripts", "bili_pull.py")
 PROCESS_MEDIA = os.path.join(HERE, "scripts", "process_media.py")
 ANIME4K_UPSCALE = os.path.join(HERE, "scripts", "anime4k_upscale.py")
 PGS_TO_SRT = os.path.join(HERE, "scripts", "pgs_to_srt.py")
+MUX_SUBS = os.path.join(HERE, "scripts", "mux_subs.py")
 UPLOAD_MEDIA = os.path.join(HERE, "scripts", "upload_media.py")
 TORRENT_DOWNLOAD = os.path.join(HERE, "scripts", "torrent_download.py")
 REMOTE_FETCH = os.path.join(HERE, "scripts", "remote_fetch.py")
@@ -320,6 +322,94 @@ def enqueue_pgs(body):
                   f, ensure_ascii=False, indent=2)
     queue.submit(job, "subtitle", [sys.executable, PGS_TO_SRT, config_path, state_path])
     return job
+
+
+def downloaded_file(path, extensions):
+    """Real path of a file under the downloads folder with one of the extensions (raises ValueError)."""
+    resolved = os.path.realpath(str(path or ""))
+    if (not resolved.startswith(DOWNLOADS_DIR + os.sep) or not os.path.isfile(resolved)
+            or not resolved.lower().endswith(extensions)):
+        raise ValueError(f"invalid downloaded file: {path}")
+    return resolved
+
+
+def enqueue_mux_subs(body):
+    """Queue adding subtitle files (.srt/.ass/.ssa/.vtt) to downloaded videos, in the subtitle lane."""
+    videos = [downloaded_file(path, VIDEO_EXTENSIONS) for path in (body.get("videos") or []) if path]
+    if not videos:
+        raise ValueError("no video selected")
+    subs = []
+    for item in body.get("subs") or []:
+        item = item if isinstance(item, dict) else {"path": item}
+        path = downloaded_file(item.get("path"), mux_subs.SUB_EXTENSIONS)
+        language = str(item.get("language") or mux_subs.guess_language(path)).lower()
+        if not re.fullmatch(r"[a-z]{2,3}", language):
+            raise ValueError(f"invalid language: {language}")
+        title = str(item.get("title") or "").strip()[:100]
+        try:
+            offset = round(float(item.get("offset") or 0), 3)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("offset must be a number of seconds") from exc
+        if abs(offset) > 3600:
+            raise ValueError("offset must be within an hour")
+        try:
+            scale = float(item.get("scale") or 1)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("scale must be a number") from exc
+        if not 0.9 <= scale <= 1.1:
+            raise ValueError("scale must be between 0.9 and 1.1")
+        subs.append({"path": path, "language": language, "title": title, "offset": offset, "scale": scale})
+    if not subs:
+        raise ValueError("no subtitle file selected")
+    remove = str(body.get("remove") or "none")
+    if remove not in mux_subs.REMOVE_MODES:
+        raise ValueError("remove must be none, image or all")
+    mux_subs.pair(videos, subs)  # raises for a subtitle with no matching video
+    config = {"videos": videos, "subs": subs, "default": bool(body.get("default", True)),
+              "remove": remove}
+    job = secrets.token_hex(8)
+    state_path = os.path.join(JOBS_DIR, job + ".json")
+    config_path = os.path.join(JOBS_DIR, job + ".config.json")
+    with open(config_path, "w", encoding="utf-8") as f:
+        json.dump(config, f, ensure_ascii=False, indent=2)
+    with open(state_path, "w", encoding="utf-8") as f:
+        json.dump({"phase": "queued", "status": "queued", "files": videos}, f, ensure_ascii=False, indent=2)
+    with open(os.path.join(JOBS_DIR, job + ".meta.json"), "w", encoding="utf-8") as f:
+        json.dump({"job": job, "kind": "mux_subs", "name": os.path.basename(videos[0]),
+                   "created": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()), **config},
+                  f, ensure_ascii=False, indent=2)
+    queue.submit(job, "subtitle", [sys.executable, MUX_SUBS, config_path, state_path])
+    return job
+
+
+_subtitle_references = {}  # (video, size, mtime) -> its subtitle tracks' cue times
+
+
+def check_mux_subs(body):
+    """Sync check of each subtitle file against the video it would go into:
+    [{path, video, status, offset, scale, score, reference, ...}]."""
+    videos = [downloaded_file(path, VIDEO_EXTENSIONS) for path in (body.get("videos") or []) if path]
+    subs = [{"path": downloaded_file(path, mux_subs.SUB_EXTENSIONS)}
+            for path in (body.get("subs") or []) if path]
+    if not videos or not subs:
+        raise ValueError("select a video and a subtitle file")
+    results = []
+    for video, video_subs in mux_subs.pair(videos, subs).items():
+        if not video_subs:
+            continue
+        info = os.stat(video)
+        key = (video, info.st_size, info.st_mtime)
+        if key not in _subtitle_references:
+            _subtitle_references.clear()  # keep only the latest video's tracks
+            _subtitle_references[key] = mux_subs.reference_tracks(video)
+        for sub in video_subs:
+            try:
+                result = mux_subs.check_sync(video, sub["path"], _subtitle_references[key],
+                                             mux_subs.guess_language(sub["path"]))
+            except (OSError, subprocess.CalledProcessError) as exc:
+                result = {"status": "unknown", "offset": 0.0, "scale": 1.0, "reason": "error", "error": str(exc)[-300:]}
+            results.append({**result, "path": sub["path"], "video": video})
+    return results
 
 
 def stop_process_group(process, timeout=10):
@@ -1171,6 +1261,8 @@ class H(BaseHTTPRequestHandler):
         "/api/anime4k": "handle_anime4k",
         "/api/anime4k/preview": "handle_anime4k_preview",
         "/api/pgs": "handle_pgs",
+        "/api/mux-subs": "handle_mux_subs",
+        "/api/mux-subs/check": "handle_mux_subs_check",
         "/api/upload": "handle_upload",
         "/api/probe": "handle_probe",
         "/api/files/downloads": "handle_list_downloads",
@@ -1579,6 +1671,26 @@ class H(BaseHTTPRequestHandler):
         except ValueError as exc:
             return self._send(400, json.dumps({"error": str(exc)}))
         self._send(200, json.dumps({"job": job}))
+
+    def handle_mux_subs(self, body):
+        if TRANSFER_ONLY:
+            return self._send(403, json.dumps({"error": "Subtitle mux is disabled in transfer-only mode"}))
+        try:
+            job = enqueue_mux_subs(body)
+        except ValueError as exc:
+            return self._send(400, json.dumps({"error": str(exc)}))
+        self._send(200, json.dumps({"job": job}))
+
+    def handle_mux_subs_check(self, body):
+        if TRANSFER_ONLY:
+            return self._send(403, json.dumps({"error": "Subtitle mux is disabled in transfer-only mode"}))
+        try:
+            results = check_mux_subs(body)
+        except ValueError as exc:
+            return self._send(400, json.dumps({"error": str(exc)}))
+        except (OSError, subprocess.CalledProcessError) as exc:
+            return self._send(500, json.dumps({"error": f"sync check failed: {exc}"}))
+        self._send(200, json.dumps({"results": results}))
 
     def handle_anime4k_preview(self, body):
         """One frame before/after, rendered by the worker in --preview mode."""
@@ -2109,9 +2221,9 @@ class H(BaseHTTPRequestHandler):
             except ValueError as exc:
                 return self._send(400, json.dumps({"error": str(exc)}))
             return self._send(200, json.dumps({"job": new_job}))
-        if meta.get("kind") == "pgs_srt":
+        if meta.get("kind") in ("pgs_srt", "mux_subs"):
             try:
-                new_job = enqueue_pgs(meta)
+                new_job = (enqueue_pgs if meta["kind"] == "pgs_srt" else enqueue_mux_subs)(meta)
             except ValueError as exc:
                 return self._send(400, json.dumps({"error": str(exc)}))
             return self._send(200, json.dumps({"job": new_job}))
