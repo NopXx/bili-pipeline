@@ -191,6 +191,7 @@ const Shared = (() => {
           <span class="badge" :class="'s-' + job.status">{{statusLabel(job.status)}}</span>
           <span class="kind">{{kindLabel(job)}}</span>
           <span class="chip-gpu" v-if="job.gpu !== null && job.gpu !== undefined && lane === 'convert'">GPU {{job.gpu}}</span>
+          <span class="chip-gpu" v-else-if="job.want_gpu && job.status === 'queued'">รอ GPU {{job.want_gpu}}</span>
           <b class="job-name" :title="job.url || job.job">{{label}}</b>
           <span class="pct" v-if="percent">{{Math.floor(+job.progress || 0)}}%</span>
         </div>

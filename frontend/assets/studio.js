@@ -8,7 +8,7 @@ const HLS_DEFAULTS = {
   // dropped); 'raw' copies the source untouched. Number rungs are H.264 SDR (tonemapped from HDR).
   rungs: [{ h: 'raw', on: false, rate: '' }, { h: 'hdr', on: false, rate: '6M' }, { h: 2160, on: true, rate: '16M' }, { h: 1440, on: true, rate: '10M' },
     { h: 1080, on: true, rate: '8M' }, { h: 720, on: false, rate: '4M' }, { h: 480, on: false, rate: '2M' }],
-  audio: ['2', 'raw'], audioBitrate: 'auto', segment: 6, poster: 5, upload: true, keepLocal: false,
+  audio: ['2', 'raw'], audioBitrate: 'auto', segment: 6, poster: 5, upload: true, keepLocal: false, gpu: '',
 }
 const HLS_MODES = [
   ['copy', 'Copy', 'เร็ว คุณภาพเท่าต้นฉบับ'], ['encode', 'Encode', 'H.264 SDR ความสูงเดียว'],
@@ -42,6 +42,8 @@ function hlsProfile(c) {
     copy_audio: c.audio.includes('raw'), upload: c.upload, keep_local: c.keepLocal,
     // null keeps every subtitle track; a list keeps only those "language|title" keys.
     subtitles: c.subs ?? undefined,
+    // '' = the first free GPU.
+    gpu: c.gpu,
   }
 }
 
@@ -82,10 +84,27 @@ const ChapterMarkers = {
     </div>`,
 }
 
+// Which GPU a conversion runs on; with one GPU there is nothing to choose.
+const GpuSelect = {
+  props: { gpus: { type: Array, default: () => [] }, modelValue: String },
+  emits: ['update:modelValue'],
+  // A saved choice this server does not have runs as auto, so show it as auto.
+  computed: { value() { return this.gpus.includes(this.modelValue) ? this.modelValue : '' } },
+  template: `
+    <section class="cfg-section" v-if="gpus.length > 1">
+      <h3>GPU</h3>
+      <select :value="value" @change="$emit('update:modelValue', $event.target.value)" aria-label="GPU">
+        <option value="">Auto (ตัวที่ว่างก่อน)</option>
+        <option v-for="g in gpus" :key="g" :value="g">GPU {{g}}</option>
+      </select>
+      <p class="hint" v-if="value">ทุกไฟล์ที่เพิ่มรอบนี้ใช้ GPU {{value}} ทีละไฟล์ · Auto แปลงพร้อมกันได้ {{gpus.length}} ไฟล์</p>
+    </section>`,
+}
+
 // Probe-aware HLS settings. `probe` is empty when the source is not local yet
 // (the Drive library queue): heights then go up to 2160 and HDR modes are off.
 const HlsConfig = {
-  props: { config: { type: Object, required: true }, probe: { type: Array, default: () => [] } },
+  props: { config: { type: Object, required: true }, probe: { type: Array, default: () => [] }, gpus: { type: Array, default: () => [] } },
   data() { return { HLS_MODES } },
   computed: {
     maxHeight() { return this.probe.length ? Math.min(...this.probe.map(m => this.tierHeight(m) || 99999)) : 2160 },
@@ -257,6 +276,7 @@ const HlsConfig = {
         </div>
         <slot></slot>
       </section>
+      <gpu-select :gpus="gpus" v-model="config.gpu"></gpu-select>
       <div class="estimate" v-if="probe.length">
         <small class="muted">ขนาดเดิม → ขนาดโดยประมาณ</small>
         <strong>{{size(inputSize)}} → {{size(estimate)}}</strong>
@@ -284,7 +304,7 @@ const A4K_MODELS = [
   ['M', 'M', 'เร็ว คมน้อย'], ['L', 'L', 'เร็ว'], ['VL', 'VL', 'แนะนำ'], ['UL', 'UL', 'คมสุด ช้าสุด'],
   ['Soft_M', 'Soft M', 'นุ่ม เร็ว'], ['Soft_L', 'Soft L', 'นุ่ม'], ['Soft_VL', 'Soft VL', 'นุ่ม คุณภาพสูง'],
 ]
-const A4K_DEFAULTS = { model: 'VL', clamp: true, strength: 100, engine: 'auto', height: 0, cq: 19, preset: 'p6', encoder: 'auto', upload: false, keepLocal: false }
+const A4K_DEFAULTS = { model: 'VL', clamp: true, strength: 100, engine: 'auto', height: 0, cq: 19, preset: 'p6', encoder: 'auto', upload: false, keepLocal: false, gpu: '' }
 const A4K_STRENGTHS = [[50, 'อ่อน'], [100, 'มาตรฐาน'], [130, 'คม'], [160, 'คมมาก']]
 
 // The preview shows source + strength * (anime4k - source), the same blend the
@@ -872,7 +892,7 @@ createApp({
       try {
         const r = await this.api('/api/process', { files: this.convertFiles, ...hlsProfile(c), delete_remote_source: deleteRemote })
         this.convertFiles = []; this.probe = []; this.convertDeleteRemote = false
-        this.queued(r.job, r.jobs?.length > 1 ? `เพิ่ม ${r.jobs.length} ไฟล์เข้าคิวแปลง (แยกงานละไฟล์ ใช้ทุก GPU)` : 'เริ่มแปลง HLS แล้ว')
+        this.queued(r.job, r.jobs?.length > 1 ? `เพิ่ม ${r.jobs.length} ไฟล์เข้าคิวแปลง (แยกงานละไฟล์)` : 'เริ่มแปลง HLS แล้ว')
       } catch (error) { this.fail(error) }
     },
 
@@ -904,7 +924,7 @@ createApp({
     a4kBody() {
       const a = this.a4k
       return { model: a.model, clamp_highlights: a.clamp, strength: (+a.strength || 0) / 100, engine: a.engine || 'auto', height: +a.height || 0, cq: +a.cq || 19, preset: a.preset,
-        encoder: a.encoder, upload: a.upload, keep_local: a.keepLocal }
+        encoder: a.encoder, upload: a.upload, keep_local: a.keepLocal, gpu: a.gpu }
     },
     async previewAnime4K() {
       const p = this.a4kPreview
@@ -950,6 +970,7 @@ createApp({
   .component('job-card', Shared.JobCard)
   .component('log-drawer', Shared.LogDrawer)
   .component('hls-config', HlsConfig)
+  .component('gpu-select', GpuSelect)
   .component('chapter-markers', ChapterMarkers)
   .component('a4k-compare', A4kCompare)
   .mount('#studio')

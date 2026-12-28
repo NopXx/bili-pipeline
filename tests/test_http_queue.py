@@ -54,6 +54,46 @@ class HttpQueueTests(unittest.TestCase):
                 thread.join(timeout=5)
 
 
+class ChosenGpuTests(unittest.TestCase):
+    def test_choice_reaches_the_queue_and_survives_retry(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as directory, patch.dict(
+            os.environ, {"BILI_JOBS_DIR": str(Path(directory) / "jobs"),
+                         "BILI_DOWNLOADS_DIR": str(Path(directory) / "downloads"),
+                         "BILI_CONVERT_GPUS": "0,1", "BILI_WEB_TOKEN": "test-token"}
+        ):
+            spec = importlib.util.spec_from_file_location("chosen_gpu_web", SCRIPTS / "bili_web.py")
+            web = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(web)
+            source = Path(web.DOWNLOADS_DIR) / "film.mkv"
+            source.parent.mkdir(exist_ok=True)
+            source.write_bytes(b"sample")
+            server = web.ThreadingHTTPServer(("127.0.0.1", 0), web.H)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+
+            def post(route, body):
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{server.server_port}{route}", data=json.dumps(body).encode(),
+                    headers={"X-Token": "test-token", "Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req, timeout=5) as response:
+                    return json.load(response)
+
+            try:
+                for route in ("/api/process", "/api/anime4k"):
+                    job = post(route, {"files": [str(source)], "gpu": "1"})["job"]
+                    self.assertEqual(web.jobs[job]["want_gpu"], "1")
+                    self.assertEqual(web.jobs[post("/api/retry", {"job": job})["job"]]["want_gpu"], "1")
+                    auto = post(route, {"files": [str(source)], "gpu": ""})["job"]
+                    self.assertIsNone(web.jobs[auto]["want_gpu"])
+                rows = {row["job"]: row for row in post("/api/jobs", {})}
+                self.assertEqual((rows[job]["want_gpu"], rows[auto]["want_gpu"]), ("1", None))
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
+
+
 class FileUploadTests(unittest.TestCase):
     def post_raw(self, port, name, data, token="test-token"):
         req = urllib.request.Request(

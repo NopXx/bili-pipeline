@@ -99,7 +99,7 @@ class JobQueue:
         atomic_file.replace(temporary, path)
 
     def _persist(self, item):
-        record = {key: item[key] for key in ("job", "lane", "command", "env_overrides", "log", "state", "meta", "status", "created_at", "gpu", "started_at", "finished_at")}
+        record = {key: item[key] for key in ("job", "lane", "command", "env_overrides", "log", "state", "meta", "status", "created_at", "gpu", "want_gpu", "started_at", "finished_at")}
         record["pid"] = item["proc"].pid if item["proc"] is not None else item.get("pid")
         path = self.root / f"{item['job']}.queue.json"
         temporary = Path(str(path) + ".tmp")
@@ -114,6 +114,7 @@ class JobQueue:
                     continue
                 record["proc"] = None
                 record.setdefault("gpu", None)
+                record.setdefault("want_gpu", None)
                 record.setdefault("started_at", None)
                 record.setdefault("finished_at", None)
                 record["cancelled"] = False
@@ -149,7 +150,7 @@ class JobQueue:
         except (OSError, ProcessLookupError):
             pass
 
-    def submit(self, job, lane, command, env_overrides=None):
+    def submit(self, job, lane, command, env_overrides=None, want_gpu=None):
         if lane not in LANES:
             raise ValueError(f"invalid queue lane: {lane}")
         if not isinstance(command, list) or not command:
@@ -165,6 +166,8 @@ class JobQueue:
                 "meta": str(self.root / f"{job}.meta.json"),
                 "status": "queued", "created_at": time.time(),
                 "proc": None, "cancelled": False, "gpu": None,
+                # A GPU the user chose for this job; None takes the first free one.
+                "want_gpu": str(want_gpu) if want_gpu not in (None, "") else None,
                 "started_at": None, "finished_at": None,
             }
             Path(item["log"]).touch()
@@ -278,7 +281,13 @@ class JobQueue:
                         if lane == "convert" and self.convert_gpus:
                             busy = {other["gpu"] for other in self.jobs.values()
                                     if other["lane"] == "convert" and other["status"] == "running"}
-                            gpu = next(device for device in self.convert_gpus if device not in busy)
+                            want = item["want_gpu"]
+                            if want in self.convert_gpus:  # one this server no longer has means auto
+                                if want in busy:
+                                    continue  # wait for it; the jobs behind may use the other GPU
+                                gpu = want
+                            else:
+                                gpu = next(device for device in self.convert_gpus if device not in busy)
                         # The log is UTF-8; without this, Python workers on Windows print in cp1252
                         # and crash on non-Latin filenames.
                         worker_env = {"PYTHONIOENCODING": "utf-8", **os.environ, **item["env_overrides"],

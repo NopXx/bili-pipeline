@@ -210,13 +210,13 @@ HLS_OPTION_KEYS = {
     "copy_video", "reencode", "ladder", "auto_hdr", "preserve_hdr",
     "ladder_heights", "ladder_bitrates", "hdr_bitrate", "height", "video_bitrate",
     "audio_channels", "audio_bitrate", "segment_seconds", "poster_seconds",
-    "gpu_tonemap", "copy_audio", "upload", "keep_local", "subtitles",
+    "gpu_tonemap", "copy_audio", "upload", "keep_local", "subtitles", "gpu",
 }
 
 
 # Anime4K restore (anime4k_upscale.py): shader model, encoder and what follows.
 ANIME4K_MODELS = ("M", "L", "VL", "UL", "Soft_M", "Soft_L", "Soft_VL")
-ANIME4K_OPTION_KEYS = {"model", "clamp_highlights", "strength", "engine", "cq", "preset", "encoder", "height", "upload", "keep_local"}
+ANIME4K_OPTION_KEYS = {"model", "clamp_highlights", "strength", "engine", "cq", "preset", "encoder", "height", "upload", "keep_local", "gpu"}
 
 
 def anime4k_config(body):
@@ -280,7 +280,8 @@ def enqueue_anime4k(body):
         json.dump({"job": job, "kind": "anime4k", "name": os.path.basename(config["files"][0]),
                    "created": time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()), **config},
                   f, ensure_ascii=False, indent=2)
-    queue.submit(job, "convert", [sys.executable, ANIME4K_UPSCALE, config_path, state_path])
+    queue.submit(job, "convert", [sys.executable, ANIME4K_UPSCALE, config_path, state_path],
+                 want_gpu=config.get("gpu"))
     return job
 
 
@@ -583,7 +584,8 @@ def enqueue_process(body, pipeline=None):
         meta["pipeline"] = pipeline
     with open(os.path.join(JOBS_DIR, job + ".meta.json"), "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, indent=2)
-    queue.submit(job, "convert", [sys.executable, PROCESS_MEDIA, config_path, state_path])
+    queue.submit(job, "convert", [sys.executable, PROCESS_MEDIA, config_path, state_path],
+                 want_gpu=config.get("gpu"))
     return job
 
 
@@ -1706,9 +1708,12 @@ class H(BaseHTTPRequestHandler):
             return self._send(400, json.dumps({"error": str(exc)}))
         command = [sys.executable, ANIME4K_UPSCALE, "--preview", path, f"{seconds:.3f}", config["model"],
                    "1" if config["clamp_highlights"] else "0", str(config["height"] or "")]
+        env = {"PYTHONIOENCODING": "utf-8", **os.environ}
+        if str(config.get("gpu")) in queue.convert_gpus:
+            env["CUDA_VISIBLE_DEVICES"] = str(config["gpu"])
         try:
             result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                                    timeout=180, env={"PYTHONIOENCODING": "utf-8", **os.environ})
+                                    timeout=180, env=env)
         except subprocess.TimeoutExpired:
             return self._send(504, json.dumps({"error": "preview timed out"}))
         if result.returncode != 0:
@@ -2154,6 +2159,7 @@ class H(BaseHTTPRequestHandler):
                 "lane": current["lane"] if current else meta.get("kind", "download"),
                 "progress": state.get("progress", 0),
                 "gpu": current.get("gpu") if current else state.get("gpu"),
+                "want_gpu": current.get("want_gpu") if current else None,
                 "parent_job": meta.get("parent_job"),
                 "created": meta.get("created", time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(modified))),
                 "log_size": size, "modified": modified,

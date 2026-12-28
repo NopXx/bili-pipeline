@@ -240,7 +240,7 @@
 
           <aside class="card sticky" v-if="source === 'library' && remote.mode === 'hls'">
             <h2>ตั้งค่า HLS</h2>
-            <hls-config :config="config" :probe="remoteProbe">
+            <hls-config :config="config" :probe="remoteProbe" :gpus="health?.convert_gpus || []">
               <div class="option-flags" style="margin-top:10px">
                 <label class="check"><input type="checkbox" v-model="remote.deleteSource"> ลบไฟล์ต้นฉบับบน Drive เมื่อสำเร็จ</label>
               </div>
@@ -420,7 +420,7 @@
           </section>
           <aside class="card sticky">
             <h2>ตั้งค่า HLS</h2>
-            <hls-config :config="config" :probe="probe">
+            <hls-config :config="config" :probe="probe" :gpus="health?.convert_gpus || []">
               <div class="option-flags" style="margin-top:10px">
                 <label class="check"><input type="checkbox" v-model="config.upload"> อัปโหลดขึ้น Drive</label>
                 <label class="check"><input type="checkbox" v-model="config.keepLocal"> เก็บ HLS ไว้ในเครื่อง</label>
@@ -519,6 +519,7 @@
                 <p class="hint">อัตโนมัติ: ใช้ libplacebo ถ้าเครื่องมี Vulkan (เร็วกว่า ~3 เท่า เช่น การ์ดจอบนเครื่องตัวเอง) ไม่งั้นใช้ PyTorch (Colab/Kaggle) · ผลลัพธ์เหมือนกัน</p>
                 <p class="hint">CQ ต่ำ = คุณภาพสูง ไฟล์ใหญ่ · 19 ใกล้เคียงต้นฉบับ · เสียง ซับ ฟอนต์ และ chapter คัดลอกจากต้นฉบับทั้งหมด</p>
               </div>
+              <gpu-select :gpus="health?.convert_gpus || []" v-model="a4k.gpu"></gpu-select>
               <div class="cfg-section">
                 <h3>หลังเสร็จ</h3>
                 <label class="check"><input type="checkbox" v-model="a4k.upload"> อัปโหลดขึ้น Drive</label>

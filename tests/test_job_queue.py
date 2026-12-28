@@ -137,6 +137,36 @@ class QueueTests(unittest.TestCase):
             queue.pump()
             self.assertEqual(queue.jobs["b" * 16]["status"], "queued")
 
+    def test_chosen_gpu_is_waited_for_without_blocking_others(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as directory, patch(
+            "job_queue.subprocess.Popen", FakeProcess
+        ):
+            queue = JobQueue(directory, convert_gpus=[0, 1])
+            queue.submit("a" * 16, "convert", ["fake"], want_gpu="1")
+            queue.submit("b" * 16, "convert", ["fake"], want_gpu=1)
+            queue.submit("c" * 16, "convert", ["fake"])
+            queue.pump()
+            self.assertEqual([queue.jobs[letter * 16]["gpu"] for letter in "abc"], ["1", None, "0"])
+            self.assertEqual(queue.jobs["a" * 16]["proc"].env["CUDA_VISIBLE_DEVICES"], "1")
+
+            # GPU 0 frees up: the job waiting for GPU 1 stays queued.
+            queue.jobs["c" * 16]["proc"].returncode = 0
+            queue.pump()
+            self.assertEqual(queue.jobs["b" * 16]["status"], "queued")
+            queue.jobs["a" * 16]["proc"].returncode = 0
+            queue.pump()
+            self.assertEqual(queue.jobs["b" * 16]["gpu"], "1")
+
+    def test_chosen_gpu_survives_restart_and_falls_back_when_gone(self):
+        with tempfile.TemporaryDirectory(dir=Path(__file__).parent) as directory, patch(
+            "job_queue.subprocess.Popen", FakeProcess
+        ):
+            JobQueue(directory, convert_gpus=[0, 1]).submit("a" * 16, "convert", ["fake"], want_gpu="1")
+            self.assertEqual(JobQueue(directory, convert_gpus=[0, 1]).jobs["a" * 16]["want_gpu"], "1")
+            queue = JobQueue(directory, convert_gpus=[0])
+            queue.pump()
+            self.assertEqual(queue.jobs["a" * 16]["gpu"], "0")
+
     def test_gpu_detection_respects_visible_devices(self):
         with patch.dict("job_queue.os.environ", {"CUDA_VISIBLE_DEVICES": "1,0"}):
             self.assertEqual(visible_convert_gpus(), ["1", "0"])
